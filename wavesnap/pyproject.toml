@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wavesnap"
+version = "0.1.0"
+description = "本地二进制波形快照库：内容寻址块存储、版本派生、字节级修订、损坏校验与崩溃安全回收"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "wavesnap" }]
+keywords = ["snapshot", "versioning", "content-addressable", "embedded", "waveform"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Archiving",
+]
+
+[project.scripts]
+wavesnap = "wavesnap.cli:main"
+
+[tool.setuptools]
+packages = ["wavesnap"]
+
+[tool.setuptools.package-data]
+wavesnap = ["py.typed"]
