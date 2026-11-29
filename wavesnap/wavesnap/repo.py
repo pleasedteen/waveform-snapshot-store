@@ -359,7 +359,7 @@ class WaveRepo:
         """读取清单引用的全部块，返回不可读块对应的逻辑区间（已合并）。"""
         bad = []
         off = 0
-        for bid, seg_len in man.entries:
+        for bid, seg_len, _src_off in man.entries:
             try:
                 self.store.read_block(bid)
             except KeyError:
@@ -381,8 +381,8 @@ class WaveRepo:
                 "版本 %d 存在不可读区间，无法完整恢复" % vid, bad
             )
         parts = []
-        for bid, seg_len in man.entries:
-            parts.append(self.store.read_block(bid)[:seg_len])
+        for bid, seg_len, src_off in man.entries:
+            parts.append(self.store.read_block(bid)[src_off:src_off + seg_len])
         return b"".join(parts)
 
     def read_range(self, vid, start, end):
@@ -402,14 +402,14 @@ class WaveRepo:
         covered = manifest_mod.entries_covering(man.entries, start, end)
         bad = []
         chunks = []
-        for _idx, bid, seg_len, seg_start, seg_end in covered:
+        for _idx, bid, seg_len, src_off, seg_start, seg_end in covered:
             try:
                 block = self.store.read_block(bid)
             except KeyError:
                 bad.append((seg_start, seg_end))
                 continue
-            lo = max(start, seg_start) - seg_start
-            hi = min(end, seg_end) - seg_start
+            lo = max(start, seg_start) - seg_start + src_off
+            hi = min(end, seg_end) - seg_start + src_off
             chunks.append((seg_start, block[lo:hi]))
         if bad:
             raise CorruptionError(
@@ -428,12 +428,12 @@ class WaveRepo:
             raise WavesnapError("版本 %d 完好，无需剪除" % vid)
         good_entries = []
         off = 0
-        for bid, seg_len in man.entries:
+        for bid, seg_len, src_off in man.entries:
             seg = (off, off + seg_len)
             if not any(seg[1] > b0 and seg[0] < b1 for b0, b1 in bad):
-                good_entries.append((bid, seg_len))
+                good_entries.append((bid, seg_len, src_off))
             off += seg_len
-        new_length = sum(seg_len for _, seg_len in good_entries)
+        new_length = sum(seg_len for _bid, seg_len, _src_off in good_entries)
         self.store.lock()
         try:
             return self._publish(vid, good_entries, new_length,
@@ -588,7 +588,7 @@ class WaveRepo:
             return
         alive_manifests.add(mname)
         man = manifest_mod.unpack(self.store.read_manifest_file(mname))
-        for bid, _seg_len in man.entries:
+        for bid, _seg_len, _src_off in man.entries:
             alive_blocks.add(bid)
 
     @staticmethod

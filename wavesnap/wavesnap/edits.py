@@ -12,8 +12,9 @@
 * ``("delete", pos, length)``：删除 ``[pos, pos+length)``；
 * ``("replace", pos, length, data)``：等价于先删除再插入（长度可不等）。
 
-所有修订先在 piece 列表上完成，最后再整体重新切成 4 KiB 块并写入存储，
-保证整批修订原子发布。
+所有修订先在 piece 列表上完成，最后再整体落成清单条目并写入新块，保证整批
+修订原子发布。落成时 ref piece 原样保留（含块内偏移），不读回块内容，因此
+底稿引用不可读块时派生版本也能发布。
 """
 
 from .blockstore import BLOCK_SIZE
@@ -22,7 +23,8 @@ from .errors import InvalidEdit
 
 def manifest_to_pieces(manifest):
     """把版本清单展开成 ref piece 列表。"""
-    return [("ref", bid, 0, seg_len) for bid, seg_len in manifest.entries]
+    return [("ref", bid, src_off, seg_len)
+            for bid, seg_len, src_off in manifest.entries]
 
 
 def _piece_len(piece):
@@ -138,53 +140,46 @@ def _erase(pieces, start, end):
 
 
 def rechunk(pieces, store):
-    """把 piece 列表重新切成 4 KiB 块并写入 store。
+    """把 piece 列表重新切成块并写入 store。
 
-    返回 ``(entries, new_length)``，entries 为 ``[(block_id, seg_len), ...]``。
+    返回 ``(entries, new_length)``，entries 为
+    ``[(block_id, seg_len, src_off), ...]``。
 
-    快速路径：若某个 piece 本身就是长度 4 KiB 的整盘 ref（块对齐修订的常见
-    情形），直接复用其块 id，不需要把字节读出来再哈希一次。
+    关键点：ref piece 直接以 ``(bid, length, src_off)`` 原样保留，**绝不读回
+    块字节**。因此即使底稿引用了不可读的块，派生版本也能正常发布——坏块
+    引用被原样带入，后续 ``verify`` 在新版本坐标下继续报告损坏；原块被补回
+    后，保留的字节按原 ``src_off`` 恢复原始内容。
+
+    raw piece（新写入但尚未入块的字节）按 4 KiB 切块写入；最后一段可短于
+    一块，由清单的分段长度描述。
     """
     entries = []
-    buffer = bytearray()  # 跨 piece 累积未满一块的原始字节
+    buffer = bytearray()  # 相邻 raw piece 累积，凑满块后写入
 
-    def flush_buffer():
-        if not buffer:
-            return
-        # 缓冲区长度不会超过 BLOCK_SIZE-1，加上下一个 piece 才可能满块。
-        bid = store.put_block(bytes(buffer))
-        entries.append((bid, len(buffer)))
-        buffer.clear()
+    def flush_full():
+        while len(buffer) >= BLOCK_SIZE:
+            chunk = bytes(buffer[:BLOCK_SIZE])
+            del buffer[:BLOCK_SIZE]
+            entries.append((store.put_block(chunk), BLOCK_SIZE, 0))
+
+    def flush_all():
+        flush_full()
+        if buffer:
+            entries.append((store.put_block(bytes(buffer)), len(buffer), 0))
+            buffer.clear()
 
     for piece in pieces:
         if piece[0] == "ref":
+            # raw 缓冲区不能跨到 ref 上，否则需要读回块内容；先冲刷。
+            flush_all()
             _, bid, src_off, length = piece
-            if not buffer and src_off == 0 and length == BLOCK_SIZE:
-                # 块边界上的整盘引用直接复用，无需把字节读回再哈希。
-                entries.append((bid, BLOCK_SIZE))
-                continue
-            # 带偏移的子区间引用（或缓冲区已有残留）：读出字节走统一拼块流程。
-            data = store.read_block(bid)[src_off:src_off + length]
-        else:
-            data = piece[1]
+            if length > 0:
+                entries.append((bid, length, src_off))
+            continue
+        buffer += piece[1]
+        flush_full()
 
-        if buffer:
-            need = BLOCK_SIZE - len(buffer)
-            buffer += data[:need]
-            data = data[need:]
-            if len(buffer) == BLOCK_SIZE:
-                bid = store.put_block(bytes(buffer))
-                entries.append((bid, BLOCK_SIZE))
-                buffer.clear()
-        # data 现在从块边界开始，整盘部分直接切块。
-        full = len(data) // BLOCK_SIZE
-        for i in range(full):
-            chunk = data[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
-            entries.append((store.put_block(chunk), BLOCK_SIZE))
-        buffer += data[full * BLOCK_SIZE:]
+    flush_all()
 
-    if buffer:
-        entries.append((store.put_block(bytes(buffer)), len(buffer)))
-
-    new_length = sum(seg_len for _, seg_len in entries)
+    new_length = sum(seg_len for _, seg_len, _src_off in entries)
     return entries, new_length

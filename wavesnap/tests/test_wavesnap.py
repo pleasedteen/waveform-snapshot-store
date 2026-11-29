@@ -335,6 +335,142 @@ class TestCorruption(TempRepoMixin, unittest.TestCase):
         clean = self.repo.trim(child)
         self.assertEqual(self.repo.verify(clean), [])
 
+    # --------------------------------------------------------- 从受损版本派生
+    def test_derive_deleting_part_of_bad_block_publishes(self):
+        # 删除坏块内部一段字节：整批编辑仍能发布，剩余坏区间按派生版本坐标
+        # 报告（两侧残段在新坐标中相邻，按合并规则应并为一段）。
+        vid, data = self._make_version()
+        b0, b1 = self._corrupt_one_block(vid, 2)
+        txn = self.repo.derive(vid)
+        txn.delete(b0 + 10, 100)
+        child = txn.commit()
+        txn.close()
+        self.assertEqual(self.repo.verify(child), [(b0, b1 - 100)])
+        # 坏区间两侧的好数据可单独恢复
+        self.assertEqual(self.repo.read_range(child, 0, b0), data[:b0])
+        self.assertEqual(
+            self.repo.read_range(child, b1 - 100, len(data) - 100),
+            data[b1:],
+        )
+        # 跨坏段的读取被拒绝，并继续报告剩余坏区间
+        with self.assertRaises(CorruptionError) as ctx:
+            self.repo.read_range(child, b0, b0 + 200)
+        self.assertEqual(ctx.exception.bad_ranges, [(b0, b1 - 100)])
+        with self.assertRaises(CorruptionError):
+            self.repo.restore(child)
+
+    def test_derive_inserting_good_data_inside_bad_segment(self):
+        # 在坏段中间插入好数据：整批发布成功，插入数据与两侧好数据各自可
+        # 独立恢复，坏区间分裂为两段（保持半开区间、排序合并规则）。
+        vid, data = self._make_version()
+        b0, b1 = self._corrupt_one_block(vid, 2)
+        blob = b"GOOD-DATA!" * 64
+        txn = self.repo.derive(vid)
+        txn.insert(b0 + 50, blob)
+        child = txn.commit()
+        txn.close()
+        ins_end = b0 + 50 + len(blob)
+        self.assertEqual(self.repo.verify(child),
+                         [(b0, b0 + 50), (ins_end, b1 + len(blob))])
+        self.assertEqual(self.repo.read_range(child, b0 + 50, ins_end), blob)
+        self.assertEqual(self.repo.read_range(child, 0, b0), data[:b0])
+        self.assertEqual(
+            self.repo.read_range(child, b1 + len(blob), len(data) + len(blob)),
+            data[b1:],
+        )
+
+    def test_later_edits_use_current_version_length(self):
+        # 派生版本长度变化后，后续编辑按当时的版本长度定位。
+        vid, data = self._make_version()
+        b0, b1 = self._corrupt_one_block(vid, 2)
+        txn = self.repo.derive(vid)
+        txn.delete(b0 + 10, 100)
+        child = txn.commit()
+        new_len = self.repo.get_manifest(child).length
+        self.assertEqual(new_len, len(data) - 100)
+        txn.replace(new_len - 5, 5, b"ZZZZZ")
+        grand = txn.commit()
+        txn.close()
+        self.assertEqual(self.repo.read_range(grand, new_len - 5, new_len),
+                         b"ZZZZZ")
+        with self.assertRaises(InvalidEdit):
+            self.repo.read_range(grand, 0, new_len + 1)
+        self.assertEqual(self.repo.get_manifest(grand).length, new_len)
+
+    def test_restoring_original_block_preserves_offsets(self):
+        # 剪净坏区间后其余内容可完整恢复；补回原块后，派生版本保留的字节
+        # 必须按原偏移恢复（块内偏移 src_off 被正确保留）。
+        vid, data = self._make_version()
+        b0, b1 = self._corrupt_one_block(vid, 2)
+
+        # 剪除受损版本 -> 其余内容完整恢复
+        trimmed = self.repo.trim(vid)
+        self.assertEqual(self.repo.restore(trimmed), data[:b0] + data[b1:])
+
+        # 派生版本删除坏块内部一段字节后，补回原块，幸存字节按原偏移还原
+        txn = self.repo.derive(vid)
+        txn.delete(b0 + 10, 100)
+        child = txn.commit()
+        txn.close()
+        self.assertEqual(self.repo.verify(child), [(b0, b1 - 100)])
+
+        man = self.repo.get_manifest(vid)
+        bid = man.entries[2][0]
+        with open(self.repo.store.object_path(
+                self.repo.store.block_digest(bid)), "wb") as f:
+            f.write(data[b0:b1])
+
+        self.assertEqual(self.repo.verify(child), [])
+        expected = bytearray(data)
+        del expected[b0 + 10:b0 + 110]
+        self.assertEqual(self.repo.restore(child), bytes(expected))
+        # 跨坏段（现已修复）读取也完整正确
+        self.assertEqual(
+            self.repo.read_range(child, b0 - 7, b1 + 7),
+            bytes(expected)[b0 - 7:b1 + 7],
+        )
+
+    def test_legacy_v1_manifest_still_readable(self):
+        # 旧格式清单（WSNMAN1，无块内偏移）仍须可读。
+        from wavesnap import manifest as manifest_mod
+        data = b"".join(bytes([i % 256]) * BLOCK_SIZE for i in range(4))
+        vid = self.repo.import_version(data)
+        man = self.repo.get_manifest(vid)
+        blob = manifest_mod.pack_legacy(
+            man.version, man.length, man.parent, man.entries, man.flags
+        )
+        name = self.repo.store.put_manifest(blob)
+        from wavesnap.repo import (
+            LOG_REC, LOG_TYPE_VERSION, VersionInfo,
+        )
+        legacy_vid = self.repo.next_vid
+        self.repo.next_vid += 1
+        self.repo._save_meta()
+        self.repo.store.append_log(LOG_REC.pack(
+            LOG_TYPE_VERSION, legacy_vid, man.length, man.parent,
+            bytes.fromhex(name),
+        ))
+        self.repo._versions[legacy_vid] = VersionInfo(
+            legacy_vid, man.length, man.parent, name, False
+        )
+        self.assertEqual(self.repo.verify(legacy_vid), [])
+        self.assertEqual(self.repo.restore(legacy_vid), data)
+        self.assertEqual(
+            self.repo.read_range(legacy_vid, 100, BLOCK_SIZE + 50),
+            data[100:BLOCK_SIZE + 50],
+        )
+
+    def test_base_delete_and_gc_keep_survivor_blocks_after_trim(self):
+        # 删除底稿并回收后，剪除版本仍须引用其块并完整恢复。
+        data = b"".join(bytes([i % 256]) * BLOCK_SIZE for i in range(6))
+        vid = self.repo.import_version(data)
+        b0, b1 = self._corrupt_one_block(vid, 2)
+        trim = self.repo.trim(vid)
+        self.repo.delete_version(vid)
+        self.repo.gc()
+        self.assertEqual(self.repo.verify(trim), [])
+        self.assertEqual(self.repo.restore(trim), data[:b0] + data[b1:])
+
 
 class TestCrashAndConcurrency(TempRepoMixin, unittest.TestCase):
     def test_uncommitted_batch_fully_invisible_and_gc_reaps(self):
