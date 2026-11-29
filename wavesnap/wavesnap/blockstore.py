@@ -61,12 +61,14 @@ class BlockStore:
         self.blocks_dir = os.path.join(self.root, "blocks")
         self.manifests_dir = os.path.join(self.root, "manifests")
         self.txn_dir = os.path.join(self.root, "txn")
+        self.pins_dir = os.path.join(self.root, "pins")
         self.index_path = os.path.join(self.root, "index.log")
         self.version_log_path = os.path.join(self.root, "versions.log")
         self.lock_path = os.path.join(self.root, "lock")
         os.makedirs(self.blocks_dir, exist_ok=True)
         os.makedirs(self.manifests_dir, exist_ok=True)
         os.makedirs(self.txn_dir, exist_ok=True)
+        os.makedirs(self.pins_dir, exist_ok=True)
         # bytes_read 统计“实际读入的仓库正文”字节数，供资源开销测试断言。
         self.bytes_read = 0
         self._lock_fd = None

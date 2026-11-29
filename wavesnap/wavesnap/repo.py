@@ -28,7 +28,7 @@ import os
 import struct
 import time
 
-from . import manifest as manifest_mod
+from . import manifest as manifest_mod, pins as pins_mod
 from .blockstore import BLOCK_SIZE, BlockStore, atomic_write, fsync_dir
 from .edits import apply_edits, manifest_to_pieces, rechunk
 from .errors import (
@@ -124,6 +124,8 @@ class WaveRepo:
         # vid -> VersionInfo（含已删除版本，deleted 位区分）
         self._versions = {}
         self._txns = {}  # tid -> Txn（本进程打开的事务）
+        # 已知版本日志长度；读路径据此无锁、低开销地发现追加的墓碑/版本记录。
+        self._log_size = 0
         self._load_meta()
         # 启动恢复：补发布带 COMMIT 标记的半成品批次。
         self._locked_recover()
@@ -160,9 +162,13 @@ class WaveRepo:
             self.store.unlock()
 
     def _replay_log(self):
-        self._versions.clear()
+        """全量重放版本日志（持锁，启动/GC 恢复时使用）。"""
         data = self.store.read_log()
-        pos = 0
+        self._apply_log_records(data, 0)
+        self._log_size = len(data)
+
+    def _apply_log_records(self, data, pos):
+        """从 pos 起应用定长日志记录，原地更新 ``_versions``。"""
         while pos + LOG_REC.size <= len(data):
             rec_type, vid, length, parent, mhash = LOG_REC.unpack_from(data, pos)
             name = mhash.hex()
@@ -174,6 +180,37 @@ class WaveRepo:
                 if vid in self._versions:
                     self._versions[vid].deleted = True
             pos += LOG_REC.size
+        return pos
+
+    def _refresh_versions(self):
+        """无锁发现自上次重放以来追加的版本/墓碑记录。
+
+        读路径专用：只用 ``stat`` 判断日志是否增长，未增长则零读取，完全不
+        触碰仓库锁，因此即便调用进程被暂停也不会阻塞任何写或回收。
+        """
+        path = self.store.version_log_path
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        if size <= self._log_size:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(self._log_size)
+                tail = f.read()
+        except OSError:
+            return
+        self.store.bytes_read += len(tail)
+        # 记录边界对齐：定长记录下，增长段必然从整记录边界开始；末尾若有
+        # 崩溃残留的不完整记录，本次先不消费，等后续完整后再重放。
+        consumed = self._apply_log_records(tail, 0)
+        self._log_size += consumed
+
+    def _append_log(self, record):
+        """追加一条版本日志并同步本实例缓存的日志长度。"""
+        self.store.append_log(record)
+        self._log_size += len(record)
 
     def _txn_dir(self, tid):
         return os.path.join(self.store.txn_dir, "%012d" % tid)
@@ -211,7 +248,7 @@ class WaveRepo:
                         length = manifest_mod.unpack(
                             self.store.read_manifest_file(mname)
                         ).length
-                        self.store.append_log(
+                        self._append_log(
                             LOG_REC.pack(
                                 LOG_TYPE_VERSION, new_vid, length,
                                 base_vid, mhash
@@ -238,6 +275,8 @@ class WaveRepo:
         self.store.reset_read_counter()
 
     def list_versions(self, include_deleted=False):
+        # 墓碑可能由别的进程追加：先无锁刷新，保证长寿命实例也能看到删除。
+        self._refresh_versions()
         out = [
             v for v in sorted(self._versions.values(), key=lambda x: x.vid)
             if include_deleted or not v.deleted
@@ -245,10 +284,13 @@ class WaveRepo:
         return out
 
     def exists(self, vid):
+        self._refresh_versions()
         info = self._versions.get(vid)
         return info is not None and not info.deleted
 
     def _require_version(self, vid):
+        # 无锁刷新：早先打开的实例也能立即看到他进程追加的墓碑。
+        self._refresh_versions()
         info = self._versions.get(vid)
         if info is None or info.deleted:
             raise NotFound("版本 %d 不存在或已删除" % vid)
@@ -259,6 +301,38 @@ class WaveRepo:
         return manifest_mod.unpack(
             self.store.read_manifest_file(info.manifest_name)
         )
+
+    # ================================================================ 读固定
+    def pin_version(self, vid):
+        """为版本 vid 的当前快照创建一个无锁读固定，返回 :class:`pins.ReadPin`。
+
+        固定保证：在 pin 释放前，GC 不会回收该版本清单及其引用的任何块——
+        即使版本随后被写墓碑并回收。整个过程不获取仓库锁。
+
+        典型用法（也是 verify/restore/read_range 的内部实现方式）::
+
+            with repo.pin_version(vid) as pin:
+                man = pin.manifest            # 已解析的清单快照
+                ... 读取 pin.block_ids 中的块 ...
+        """
+        # 选版本前刷新，拒绝已删除版本。
+        info = self._require_version(vid)
+        man = manifest_mod.unpack(
+            self.store.read_manifest_file(info.manifest_name)
+        )
+        block_ids = [bid for bid, _seg_len in man.entries]
+        pin = pins_mod.create_pin(
+            self.store.pins_dir, info.manifest_name, block_ids,
+            durable=self.durable,
+        )
+        pin.manifest = man
+        # 固定落盘后再刷新一次：若墓碑恰好在“检查通过—写 pin”之间由别的
+        # 进程提交，这里立即让新读失败（pin 同时被回收）。
+        self._refresh_versions()
+        if self._versions.get(vid) is None or self._versions[vid].deleted:
+            pin.release()
+            raise NotFound("版本 %d 不存在或已删除" % vid)
+        return pin
 
     # ================================================================ 写入：初版
     def import_version(self, data):
@@ -281,7 +355,7 @@ class WaveRepo:
         self._save_meta()
         blob = manifest_mod.pack(vid, length, parent_vid, entries, flags)
         mname = self.store.put_manifest(blob)
-        self.store.append_log(
+        self._append_log(
             LOG_REC.pack(
                 LOG_TYPE_VERSION, vid, length, parent_vid,
                 bytes.fromhex(mname)
@@ -355,6 +429,26 @@ class WaveRepo:
         return latest
 
     # ================================================================ 校验与恢复
+    def _read_pause_hook(self, pin):
+        """测试接缝：WAVESNAP_READ_PAUSE_DIR 指向一个目录时，固定建立后
+        在真正读取块之前创建 ``<dir>/<pid>`` 并阻塞等待它被删除。
+
+        仅在显式配置环境变量时生效，正常运行零开销。它让本地多进程测试能
+        在“已选定版本、固定已建立”的确定时刻挂起读，以模拟 SIGSTOP/长暂停，
+        验证 GC 不会打断该读且不被该读阻塞。
+        """
+        hook_dir = os.environ.get("WAVESNAP_READ_PAUSE_DIR")
+        if not hook_dir:
+            return
+        marker = os.path.join(hook_dir, str(os.getpid()))
+        try:
+            with open(marker, "wb") as f:
+                f.write(b"paused")
+            while os.path.exists(marker):
+                time.sleep(0.02)
+        except OSError:
+            return
+
     def _bad_ranges(self, man):
         """读取清单引用的全部块，返回不可读块对应的逻辑区间（已合并）。"""
         bad = []
@@ -369,21 +463,30 @@ class WaveRepo:
 
     def verify(self, vid):
         """校验版本，返回不可读字节区间列表（空列表表示完好）。"""
-        man = self.get_manifest(vid)
-        return self._bad_ranges(man)
+        pin = self.pin_version(vid)
+        try:
+            self._read_pause_hook(pin)
+            return self._bad_ranges(pin.manifest)
+        finally:
+            pin.release()
 
     def restore(self, vid):
         """完整恢复版本；存在不可读区间时抛 CorruptionError。"""
-        man = self.get_manifest(vid)
-        bad = self._bad_ranges(man)
-        if bad:
-            raise CorruptionError(
-                "版本 %d 存在不可读区间，无法完整恢复" % vid, bad
-            )
-        parts = []
-        for bid, seg_len in man.entries:
-            parts.append(self.store.read_block(bid)[:seg_len])
-        return b"".join(parts)
+        pin = self.pin_version(vid)
+        try:
+            man = pin.manifest
+            self._read_pause_hook(pin)
+            bad = self._bad_ranges(man)
+            if bad:
+                raise CorruptionError(
+                    "版本 %d 存在不可读区间，无法完整恢复" % vid, bad
+                )
+            parts = []
+            for bid, seg_len in man.entries:
+                parts.append(self.store.read_block(bid)[:seg_len])
+            return b"".join(parts)
+        finally:
+            pin.release()
 
     def read_range(self, vid, start, end):
         """恢复版本的 [start, end) 区间。
@@ -391,49 +494,59 @@ class WaveRepo:
         区间内任何块不可读都会抛 CorruptionError（bad_ranges 给出该版本中
         全部不可读逻辑区间）；坏片段两侧的完好区间可单独调用本方法恢复。
         """
-        man = self.get_manifest(vid)
-        if start < 0 or end < start or end > man.length:
-            raise InvalidEdit(
-                "区间 [%d, %d) 非法（版本长度 %d）"
-                % (start, end, man.length)
-            )
-        if start == end:
-            return b""
-        covered = manifest_mod.entries_covering(man.entries, start, end)
-        bad = []
-        chunks = []
-        for _idx, bid, seg_len, seg_start, seg_end in covered:
-            try:
-                block = self.store.read_block(bid)
-            except KeyError:
-                bad.append((seg_start, seg_end))
-                continue
-            lo = max(start, seg_start) - seg_start
-            hi = min(end, seg_end) - seg_start
-            chunks.append((seg_start, block[lo:hi]))
-        if bad:
-            raise CorruptionError(
-                "版本 %d 的请求区间包含不可读块" % vid,
-                self._bad_ranges(man),
-            )
-        chunks.sort(key=lambda x: x[0])
-        return b"".join(c for _off, c in chunks)
+        pin = self.pin_version(vid)
+        try:
+            man = pin.manifest
+            if start < 0 or end < start or end > man.length:
+                raise InvalidEdit(
+                    "区间 [%d, %d) 非法（版本长度 %d）"
+                    % (start, end, man.length)
+                )
+            if start == end:
+                return b""
+            self._read_pause_hook(pin)
+            covered = manifest_mod.entries_covering(man.entries, start, end)
+            bad = []
+            chunks = []
+            for _idx, bid, seg_len, seg_start, seg_end in covered:
+                try:
+                    block = self.store.read_block(bid)
+                except KeyError:
+                    bad.append((seg_start, seg_end))
+                    continue
+                lo = max(start, seg_start) - seg_start
+                hi = min(end, seg_end) - seg_start
+                chunks.append((seg_start, block[lo:hi]))
+            if bad:
+                raise CorruptionError(
+                    "版本 %d 的请求区间包含不可读块" % vid,
+                    self._bad_ranges(man),
+                )
+            chunks.sort(key=lambda x: x[0])
+            return b"".join(c for _off, c in chunks)
+        finally:
+            pin.release()
 
     # ================================================================ 剪除
     def trim(self, vid):
         """从受损版本剪除全部不可读区间，发布可完整恢复的新版本。"""
-        man = self.get_manifest(vid)
-        bad = self._bad_ranges(man)
-        if not bad:
-            raise WavesnapError("版本 %d 完好，无需剪除" % vid)
-        good_entries = []
-        off = 0
-        for bid, seg_len in man.entries:
-            seg = (off, off + seg_len)
-            if not any(seg[1] > b0 and seg[0] < b1 for b0, b1 in bad):
-                good_entries.append((bid, seg_len))
-            off += seg_len
-        new_length = sum(seg_len for _, seg_len in good_entries)
+        # 读阶段同样先固定：扫描坏区间期间 GC 不能在脚下回收块。
+        pin = self.pin_version(vid)
+        try:
+            man = pin.manifest
+            bad = self._bad_ranges(man)
+            if not bad:
+                raise WavesnapError("版本 %d 完好，无需剪除" % vid)
+            good_entries = []
+            off = 0
+            for bid, seg_len in man.entries:
+                seg = (off, off + seg_len)
+                if not any(seg[1] > b0 and seg[0] < b1 for b0, b1 in bad):
+                    good_entries.append((bid, seg_len))
+                off += seg_len
+            new_length = sum(seg_len for _, seg_len in good_entries)
+        finally:
+            pin.release()
         self.store.lock()
         try:
             return self._publish(vid, good_entries, new_length,
@@ -444,10 +557,12 @@ class WaveRepo:
     # ================================================================ 删除与 GC
     def delete_version(self, vid):
         """为版本写墓碑。空间在下次 gc() 时回收。"""
-        self._require_version(vid)
         self.store.lock()
         try:
-            self.store.append_log(
+            # 持锁再刷新一次，避免与并发追加竞争后误判版本状态。
+            self._refresh_versions()
+            self._require_version(vid)
+            self._append_log(
                 LOG_REC.pack(
                     LOG_TYPE_TOMBSTONE, vid, 0, 0, b"\x00" * 32
                 )
@@ -478,6 +593,7 @@ class WaveRepo:
             alive_manifests = set()
             alive_blocks = set()
             reaped_txns = 0
+            reaped_pins = 0
 
             # 根 1：所有未删除版本
             for info in self._versions.values():
@@ -518,6 +634,33 @@ class WaveRepo:
                         # 无主事务：整个目录都是可回收的遗留空间。
                         reaped_txns += 1
                         self._rmtree(tdir)
+
+            # 根 3：进行中的读固定。读不持锁，GC 必须凭 pin 保留它们钉住的
+            # 快照；进程已死（含被强杀）的遗留 pin 直接回收，其独占数据随之
+            # 释放。被 SIGSTOP 暂停的进程仍存活，快照按原内容保留到读恢复。
+            for path, _name in pins_mod.iter_pin_files(self.store.pins_dir):
+                try:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                    pid, mname, block_ids = pins_mod.parse_pin(data)
+                except (OSError, ValueError):
+                    # 损坏/写一半的 pin：当作遗留删除。
+                    try:
+                        os.remove(path)
+                        reaped_pins += 1
+                    except OSError:
+                        pass
+                    continue
+                if pins_mod.pid_alive(pid):
+                    alive_manifests.add(mname)
+                    alive_blocks.update(block_ids)
+                else:
+                    try:
+                        os.remove(path)
+                        reaped_pins += 1
+                    except FileNotFoundError:
+                        pass
+            self._sweep_tmp(self.store.pins_dir)
 
             # 回收孤儿清单（含崩溃残留的 .tmp 临时文件）
             manifests_removed = 0
@@ -565,6 +708,7 @@ class WaveRepo:
                 "manifests_removed": manifests_removed,
                 "orphan_files_removed": orphan_files,
                 "txns_reaped": reaped_txns,
+                "pins_reaped": reaped_pins,
                 "bytes_freed": bytes_freed,
             }
         finally:
@@ -750,7 +894,7 @@ class Txn:
                     os._exit(17)
 
             # 4) 追加版本日志（崩溃在这之后也不会重复：重开按清单哈希去重）
-            repo.store.append_log(
+            repo._append_log(
                 LOG_REC.pack(
                     LOG_TYPE_VERSION, new_vid, new_length, self.base_vid,
                     bytes.fromhex(mname)

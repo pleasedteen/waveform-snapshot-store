@@ -15,7 +15,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 def main():
     t0 = time.time()
     loader = unittest.TestLoader()
-    suite = loader.loadTestsFromName("tests.test_wavesnap")
+    suite = unittest.TestSuite()
+    for module in ("tests.test_wavesnap", "tests.test_readpin"):
+        suite.addTests(loader.loadTestsFromName(module))
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     elapsed = time.time() - t0
