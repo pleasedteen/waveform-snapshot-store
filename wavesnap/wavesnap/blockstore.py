@@ -28,6 +28,9 @@ INDEX_MAGIC = b"WSNIDX1\n"
 
 BLOCK_SIZE = 4096
 HASH_LEN = 32
+# 版本日志定长记录大小（见 repo.LOG_REC：u8 + u32 + u64 + u32 + 32B）。
+# 在此本地定义以避免 blockstore -> repo 的循环导入，二者必须保持一致。
+LOG_REC_SIZE = 1 + 4 + 8 + 4 + 32
 
 
 def fsync_dir(path):
@@ -82,19 +85,41 @@ class BlockStore:
         if not os.path.exists(self.index_path):
             atomic_write(self.index_path, INDEX_MAGIC, durable=self.durable)
             return
+        self._ingest_index(self._read_index_bytes())
+
+    def _read_index_bytes(self):
         with open(self.index_path, "rb") as f:
             data = f.read()
         self.bytes_read += len(data)
+        return data
+
+    def _ingest_index(self, data):
+        """把索引字节并入内存映射（可安全重复调用）。
+
+        索引只追加、记录幂等：同一 hash 对应同一 id；以 max 推进块 id 水位，
+        因此长事务等待后重读索引不会破坏已有映射，只会补上其他进程新写入的
+        块，并纠正本进程过期的 _next_block_id。
+        """
         pos = len(INDEX_MAGIC)
         if data[:pos] != INDEX_MAGIC:
             raise ValueError("块索引魔数不匹配，仓库可能已损坏: %s" % self.index_path)
         while pos + INDEX_REC_SIZE <= len(data):
             bid, h, size = INDEX_REC.unpack_from(data, pos)
-            self._hash_to_id[h] = bid
-            self._id_to_hash[bid] = (h, size)
+            self._hash_to_id.setdefault(h, bid)
+            self._id_to_hash.setdefault(bid, (h, size))
             if bid >= self._next_block_id:
                 self._next_block_id = bid + 1
             pos += INDEX_REC_SIZE
+
+    def reload_index_locked(self):
+        """持锁重读块索引。
+
+        长事务等待期间其他进程可能已追加块记录并推进块 id 水位；写入新块前
+        必须以磁盘索引为准，否则会分配出已被占用的块 id，冲掉并发版本引用
+        的内容寻址块。
+        """
+        if os.path.exists(self.index_path):
+            self._ingest_index(self._read_index_bytes())
 
     # ------------------------------------------------------------------ 锁
     def lock(self):
@@ -149,14 +174,33 @@ class BlockStore:
             fsync_dir(os.path.dirname(path))
         bid = self._next_block_id
         self._next_block_id += 1
-        with open(self.index_path, "ab") as f:
-            f.write(INDEX_REC.pack(bid, digest, len(data)))
-            f.flush()
-            if self.durable:
-                os.fsync(f.fileno())
+        self._append_index_record(INDEX_REC.pack(bid, digest, len(data)))
         self._hash_to_id[digest] = bid
         self._id_to_hash[bid] = (digest, len(data))
         return bid
+
+    def _append_index_record(self, payload):
+        """向块索引追加定长记录；追加前先截断崩溃残留的不完整尾记录。
+
+        与版本日志同理：若上次写在中途被强制终止，索引尾部可能有不足一条
+        记录的残留字节，直接在其后追加会让后续记录错位。调用方持有仓库锁。
+        """
+        if os.path.exists(self.index_path):
+            size = os.path.getsize(self.index_path)
+            # 索引文件以 8 字节魔数开头，其后才是定长记录。
+            body = size - len(INDEX_MAGIC)
+            if body > 0 and body % INDEX_REC_SIZE != 0:
+                valid = len(INDEX_MAGIC) + (body // INDEX_REC_SIZE) * INDEX_REC_SIZE
+                with open(self.index_path, "r+b") as f:
+                    f.truncate(valid)
+                    f.flush()
+                    if self.durable:
+                        os.fsync(f.fileno())
+        with open(self.index_path, "ab") as f:
+            f.write(payload)
+            f.flush()
+            if self.durable:
+                os.fsync(f.fileno())
 
     def read_block(self, bid):
         """读取块并校验 sha256 与长度；不可读（缺失/IO 错误/校验失败）时
@@ -203,7 +247,22 @@ class BlockStore:
 
     # ------------------------------------------------------------------ 版本日志
     def append_log(self, record):
-        """向版本日志追加一条定长记录并 fsync。"""
+        """向版本日志追加一条定长记录并 fsync。
+
+        强制终止可能在一次写中途发生，日志尾部留下不完整记录。重放会忽略
+        它，但如果直接在其后追加，新记录会落在非整数倍记录边界上，之后再
+        重放就会跨边界解析出被污染的字段。因此追加前先把尾部截断到最近的
+        完整记录边界（调用方持有仓库锁，且定长记录天然自描述，截断安全）。
+        """
+        if os.path.exists(self.version_log_path):
+            size = os.path.getsize(self.version_log_path)
+            valid = (size // LOG_REC_SIZE) * LOG_REC_SIZE
+            if valid != size:
+                with open(self.version_log_path, "r+b") as f:
+                    f.truncate(valid)
+                    f.flush()
+                    if self.durable:
+                        os.fsync(f.fileno())
         with open(self.version_log_path, "ab") as f:
             f.write(record)
             f.flush()

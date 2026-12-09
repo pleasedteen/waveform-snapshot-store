@@ -150,6 +150,21 @@ class WaveRepo:
             durable=self.durable,
         )
 
+    def _reload_meta_locked(self):
+        """持锁重新读取水位。
+
+        长事务在等待期间，其他进程可能已经推进并落盘了版本/事务水位；
+        本进程内存中的 next_vid/next_tid 会过期。分配新编号前必须以磁盘上
+        的 meta.json 为准，否则会与并发提交的版本撞号。
+        """
+        if os.path.exists(self.meta_path):
+            with open(self.meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.next_vid = max(self.next_vid, int(meta["next_vid"]))
+            self.next_tid = max(self.next_tid, int(meta["next_tid"]))
+        # 块索引同样只追加：重读以纳入其他进程等待期间新写入的块与 id 水位。
+        self.store.reload_index_locked()
+
     # ================================================================ 恢复
     def _locked_recover(self):
         self.store.lock()
@@ -267,6 +282,7 @@ class WaveRepo:
             raise InvalidEdit("初版数据必须是字节串")
         self.store.lock()
         try:
+            self._reload_meta_locked()
             pieces = [("raw", bytes(data[i:i + BLOCK_SIZE]))
                       for i in range(0, len(data), BLOCK_SIZE)]
             entries, length = rechunk(pieces, self.store)
@@ -298,6 +314,7 @@ class WaveRepo:
         ttl = self.lease_ttl if lease_ttl is None else float(lease_ttl)
         self.store.lock()
         try:
+            self._reload_meta_locked()
             base = self.get_manifest(base_vid)  # 校验底稿存在
             tid = self.next_tid
             self.next_tid += 1
@@ -436,6 +453,7 @@ class WaveRepo:
         new_length = sum(seg_len for _, seg_len in good_entries)
         self.store.lock()
         try:
+            self._reload_meta_locked()
             return self._publish(vid, good_entries, new_length,
                                  flags=manifest_mod.FLAG_TRIMMED)
         finally:
@@ -714,6 +732,8 @@ class Txn:
         repo = self.repo
         repo.store.lock()
         try:
+            # 等待期间其他进程可能已推进版本水位：以磁盘 meta 为准再分配。
+            repo._reload_meta_locked()
             batch_name = "%012d" % self._batch_seq
             bdir = os.path.join(self.tdir, batch_name)
             os.makedirs(bdir, exist_ok=True)
