@@ -85,9 +85,13 @@ class BlockStore:
         with open(self.index_path, "rb") as f:
             data = f.read()
         self.bytes_read += len(data)
-        pos = len(INDEX_MAGIC)
-        if data[:pos] != INDEX_MAGIC:
+        self._parse_index(data)
+
+    def _parse_index(self, data):
+        """解析只追加的块索引记录并合并进内存映射（重复记录幂等）。"""
+        if data[:len(INDEX_MAGIC)] != INDEX_MAGIC:
             raise ValueError("块索引魔数不匹配，仓库可能已损坏: %s" % self.index_path)
+        pos = len(INDEX_MAGIC)
         while pos + INDEX_REC_SIZE <= len(data):
             bid, h, size = INDEX_REC.unpack_from(data, pos)
             self._hash_to_id[h] = bid
@@ -95,6 +99,21 @@ class BlockStore:
             if bid >= self._next_block_id:
                 self._next_block_id = bid + 1
             pos += INDEX_REC_SIZE
+
+    def reload_index(self):
+        """重新读取 index.log，合并其他进程追加的块登记记录。
+
+        长生命周期的 BlockStore（例如早就打开仓库、稍后才执行 ``gc`` 或
+        提交事务的实例）其块 id 水位可能落后于其他进程；在持仓库锁的关键
+        段开始时调用本方法，可避免把新块当作孤儿回收，以及避免分配重复
+        的数字块 id。
+        """
+        if not os.path.exists(self.index_path):
+            return
+        with open(self.index_path, "rb") as f:
+            data = f.read()
+        self.bytes_read += len(data)
+        self._parse_index(data)
 
     # ------------------------------------------------------------------ 锁
     def lock(self):

@@ -129,16 +129,39 @@ class WaveRepo:
         self._locked_recover()
 
     # ================================================================ 元数据
+    def _read_meta(self):
+        """读取 meta.json 的 ``(next_vid, next_tid)``；不存在返回 None。"""
+        if not os.path.exists(self.meta_path):
+            return None
+        with open(self.meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        return int(meta["next_vid"]), int(meta["next_tid"])
+
     def _load_meta(self):
-        if os.path.exists(self.meta_path):
-            with open(self.meta_path, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            self.next_vid = int(meta["next_vid"])
-            self.next_tid = int(meta["next_tid"])
-        else:
+        disk = self._read_meta()
+        if disk is None:
             self.next_vid = 1
             self.next_tid = 1
             self._save_meta()
+        else:
+            self.next_vid, self.next_tid = disk
+
+    def _sync_meta_watermarks_locked(self):
+        """把其他进程推进到 meta.json 的号段水位合并进本实例（只增不减）。
+
+        调用方必须已持有仓库 flock：meta.json 的所有写入都在锁内完成。
+        一个早就打开仓库的长生命周期实例可能缓存着旧的 ``next_vid`` /
+        ``next_tid``；若直接用旧值 ``_save_meta`` 或分配编号，就会回退水位
+        并与其他进程已发布的版本/事务撞号。
+        """
+        disk = self._read_meta()
+        if disk is None:
+            return
+        disk_vid, disk_tid = disk
+        if disk_vid > self.next_vid:
+            self.next_vid = disk_vid
+        if disk_tid > self.next_tid:
+            self.next_tid = disk_tid
 
     def _save_meta(self):
         atomic_write(
@@ -159,13 +182,33 @@ class WaveRepo:
         finally:
             self.store.unlock()
 
+    def _refresh_locked(self):
+        """持锁刷新本实例的全部追加式持久状态。
+
+        长生命周期实例的块索引、meta 号段水位与版本表都可能落后于其他
+        进程（崩溃补发布、别的进程提交/回收）。在 GC 或新的编号分配前调用
+        本方法，保证：
+
+        * GC 的存活根集合来自磁盘上最新的 versions.log / 事务标记，不会
+          按过期缓存误删已恢复版本的清单与块；
+        * 新提交/派生分配的版本号、事务号、块 id 不会与其他进程撞号；
+        * 恢复幂等，且不会用旧水位覆盖 meta.json。
+        """
+        self.store.reload_index()
+        self._sync_meta_watermarks_locked()
+        self._replay_log()
+        self._recover_txns()
+
     def _replay_log(self):
         self._versions.clear()
         data = self.store.read_log()
         pos = 0
+        max_vid = self.next_vid - 1
         while pos + LOG_REC.size <= len(data):
             rec_type, vid, length, parent, mhash = LOG_REC.unpack_from(data, pos)
             name = mhash.hex()
+            if vid > max_vid:
+                max_vid = vid
             if rec_type == LOG_TYPE_VERSION:
                 self._versions[vid] = VersionInfo(
                     vid, length, parent, name, False, deleted=False
@@ -174,6 +217,9 @@ class WaveRepo:
                 if vid in self._versions:
                     self._versions[vid].deleted = True
             pos += LOG_REC.size
+        # 版本日志里出现过的最大编号同样是号段水位的下界（防御 meta 丢失/回退）。
+        if max_vid + 1 > self.next_vid:
+            self.next_vid = max_vid + 1
 
     def _txn_dir(self, tid):
         return os.path.join(self.store.txn_dir, "%012d" % tid)
@@ -200,6 +246,10 @@ class WaveRepo:
                 with open(commit_path, "rb") as f:
                     base_vid, new_vid, mhash = COMMIT_REC.unpack(f.read())
                 mname = mhash.hex()
+                # COMMIT 中预分配的版本号也是号段水位的下界：崩溃可能发生
+                # 在 meta 落盘之后、版本日志追加之前（注入点 B）。
+                if new_vid + 1 > self.next_vid:
+                    self.next_vid = new_vid + 1
                 published = os.path.exists(os.path.join(bdir, "PUBLISHED"))
                 if not published:
                     # 按清单哈希去重：崩溃可能发生在日志追加之后。
@@ -225,6 +275,25 @@ class WaveRepo:
                         PUBLISHED_REC.pack(new_vid),
                         durable=self.durable,
                     )
+                elif new_vid not in self._versions:
+                    # PUBLISHED 已由另一个进程的补发布写入，但本实例的版本
+                    # 表尚未包含该记录（长生命周期实例的过期缓存）：按日志
+                    # 重放后的状态本应存在；这里再兜底登记，保证 GC 根集合
+                    # 与后续读取能找到该版本的清单。
+                    log_info = next(
+                        (v for v in self._versions.values()
+                         if v.manifest_name == mname),
+                        None,
+                    )
+                    if log_info is not None:
+                        self._versions[new_vid] = log_info
+                    else:
+                        length = manifest_mod.unpack(
+                            self.store.read_manifest_file(mname)
+                        ).length
+                        self._versions[new_vid] = VersionInfo(
+                            new_vid, length, base_vid, mname, False
+                        )
             self.next_tid = max(self.next_tid, tid + 1)
         self._save_meta()
 
@@ -267,6 +336,7 @@ class WaveRepo:
             raise InvalidEdit("初版数据必须是字节串")
         self.store.lock()
         try:
+            self._refresh_locked()  # 取最新块 id 水位与版本号，避免跨进程撞号
             pieces = [("raw", bytes(data[i:i + BLOCK_SIZE]))
                       for i in range(0, len(data), BLOCK_SIZE)]
             entries, length = rechunk(pieces, self.store)
@@ -298,6 +368,7 @@ class WaveRepo:
         ttl = self.lease_ttl if lease_ttl is None else float(lease_ttl)
         self.store.lock()
         try:
+            self._refresh_locked()  # 合并其他进程推进的号段/索引/版本状态
             base = self.get_manifest(base_vid)  # 校验底稿存在
             tid = self.next_tid
             self.next_tid += 1
@@ -331,7 +402,7 @@ class WaveRepo:
         # 恢复该事务可能遗留的已提交批次，再以最新版本为底稿。
         self.store.lock()
         try:
-            self._recover_txns()
+            self._refresh_locked()
             latest = self._latest_published_vid(tdir, base_vid)
             base = self.get_manifest(latest)
             txn = Txn(self, tid, tdir, base, self.lease_ttl)
@@ -436,6 +507,7 @@ class WaveRepo:
         new_length = sum(seg_len for _, seg_len in good_entries)
         self.store.lock()
         try:
+            self._refresh_locked()  # 用最新号段水位分配 trim 新版本号
             return self._publish(vid, good_entries, new_length,
                                  flags=manifest_mod.FLAG_TRIMMED)
         finally:
@@ -444,15 +516,16 @@ class WaveRepo:
     # ================================================================ 删除与 GC
     def delete_version(self, vid):
         """为版本写墓碑。空间在下次 gc() 时回收。"""
-        self._require_version(vid)
         self.store.lock()
         try:
+            self._refresh_locked()
+            info = self._require_version(vid)
             self.store.append_log(
                 LOG_REC.pack(
                     LOG_TYPE_TOMBSTONE, vid, 0, 0, b"\x00" * 32
                 )
             )
-            self._versions[vid].deleted = True
+            info.deleted = True
         finally:
             self.store.unlock()
 
@@ -472,8 +545,11 @@ class WaveRepo:
         """
         self.store.lock()
         try:
-            # 先做一次崩溃恢复，确保带 COMMIT 的批次不被误删。
-            self._recover_txns()
+            # 先把其他进程追加的块索引、meta 水位、版本日志与事务恢复结果
+            # 合并进本实例：GC 的存活根集合必须以磁盘上的最新持久状态为准，
+            # 否则一个早就打开仓库的实例会用过期的 _versions/块索引把别的
+            # 进程刚恢复（或刚发布）的版本及其独占块误判为孤儿删掉。
+            self._refresh_locked()
 
             alive_manifests = set()
             alive_blocks = set()
@@ -714,6 +790,12 @@ class Txn:
         repo = self.repo
         repo.store.lock()
         try:
+            # 事务可能已等待很久：期间其他进程（崩溃补发布、别的事务）可能
+            # 已经推进了 next_vid / next_tid 与块 id 水位。提交前在锁内
+            # 刷新，保证本批发布的是全新编号，绝不复用已恢复版本的编号或
+            # 已登记的块 id。
+            repo._refresh_locked()
+
             batch_name = "%012d" % self._batch_seq
             bdir = os.path.join(self.tdir, batch_name)
             os.makedirs(bdir, exist_ok=True)
