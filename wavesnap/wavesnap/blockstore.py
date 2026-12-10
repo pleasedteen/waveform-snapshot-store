@@ -3,8 +3,9 @@
 存储布局（仓库根目录下）::
 
     blocks/aa/000000000001        不可变块对象，按 sha256 前两个十六进制位分片
-    index.log                     追加式块索引：id -> (sha256, 长度)
-    versions.log                  追加式版本日志
+    index.log                     块索引：id -> (sha256, 长度)；写入追加，
+                                  GC 后原子压缩为仅含存活块的索引
+    versions.log                  只追加的版本日志与墓碑
     manifests/000000000003        不可变版本清单对象
     txn/                          进行中的派生事务
     lock                          进程间互斥锁
@@ -12,7 +13,8 @@
 
 块对象是内容寻址的：写入前先算 sha256，相同内容只保留一份。对外暴露数字
 块 ID（``uint32``，按写入顺序分配），使版本清单可以用紧凑的定长记录表示。
-索引只追加、不压缩，因此 GC 只需要删除块文件本身。
+版本日志保持只追加；块索引在 GC 回收后会压缩，以限制长期轮换仓库的元数据
+体积，压缩时保留所有存活块的原数字 ID。
 """
 
 import hashlib
@@ -96,6 +98,18 @@ class BlockStore:
                 self._next_block_id = bid + 1
             pos += INDEX_REC_SIZE
 
+    def reload_index(self):
+        """从磁盘重新读取块索引。
+
+        长生命周期进程可能在另一个进程执行 GC/索引压缩后仍持有旧缓存；
+        在持锁的回收/发布路径上调用本方法，可让块 ID 映射与当前磁盘索引
+        一致。索引压缩通过临时文件 + rename 替换，读取方不会看到半份索引。
+        """
+        self._hash_to_id = {}
+        self._id_to_hash = {}
+        self._next_block_id = 1
+        self._load_index()
+
     # ------------------------------------------------------------------ 锁
     def lock(self):
         """获取进程间排他锁（非阻塞；同进程可重入）。"""
@@ -134,8 +148,18 @@ class BlockStore:
             raise ValueError("块长度超过 %d 字节" % BLOCK_SIZE)
         digest = hashlib.sha256(data).digest()
         existing = self._hash_to_id.get(digest)
-        if existing is not None:
+        if existing is not None and self.block_exists(digest):
             return existing
+
+        # 长生命周期进程的内存索引可能落后于另一个进程刚完成的 GC/索引压缩：
+        # 缓存里仍有旧 bid，但块文件和旧索引记录都已被回收。先以磁盘索引为准
+        # 对账一次；若内容对应的块已不存在，则作为新块重新分配 ID 并写入。
+        if existing is not None:
+            self.reload_index()
+            existing = self._hash_to_id.get(digest)
+            if existing is not None and self.block_exists(digest):
+                return existing
+
         path = self.object_path(digest)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
@@ -161,7 +185,12 @@ class BlockStore:
     def read_block(self, bid):
         """读取块并校验 sha256 与长度；不可读（缺失/IO 错误/校验失败）时
         统一抛出 KeyError，调用方据此报告不可读区间。"""
-        digest, size = self._id_to_hash[bid]
+        try:
+            digest, size = self._id_to_hash[bid]
+        except KeyError:
+            # 长生命周期实例可能在其他进程压缩/追加索引后尚未刷新缓存。
+            self.reload_index()
+            digest, size = self._id_to_hash[bid]
         path = self.object_path(digest)
         try:
             with open(path, "rb") as f:
@@ -200,6 +229,34 @@ class BlockStore:
             os.remove(path)
         except FileNotFoundError:
             pass
+
+    def compact_index(self, live_bids):
+        """把追加式块索引重写为只包含存活块的紧凑索引。
+
+        调用方必须持有仓库写锁，并且已经删除所有非存活块文件。保留下来的
+        数字块 ID 不变，因此现有清单中的 ``block_id`` 仍然有效。旧索引通过
+        ``index.log.tmp`` + rename 原子替换；崩溃在 rename 前时旧索引仍可用，
+        下次 GC 会重新压缩。
+        """
+        live_bids = set(live_bids)
+        records = bytearray(INDEX_MAGIC)
+        for bid in sorted(live_bids):
+            digest, size = self._id_to_hash[bid]
+            records += INDEX_REC.pack(bid, digest, size)
+        atomic_write(self.index_path, bytes(records), durable=self.durable)
+
+        self._hash_to_id = {
+            digest: bid
+            for bid, (digest, _size) in self._id_to_hash.items()
+            if bid in live_bids
+        }
+        self._id_to_hash = {
+            bid: value
+            for bid, value in self._id_to_hash.items()
+            if bid in live_bids
+        }
+        if live_bids:
+            self._next_block_id = max(self._next_block_id, max(live_bids) + 1)
 
     # ------------------------------------------------------------------ 版本日志
     def append_log(self, record):
