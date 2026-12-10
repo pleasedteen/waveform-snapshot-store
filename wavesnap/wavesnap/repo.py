@@ -135,6 +135,8 @@ class WaveRepo:
                 meta = json.load(f)
             self.next_vid = int(meta["next_vid"])
             self.next_tid = int(meta["next_tid"])
+            # 块号高水位持久化：索引压缩后旧块登记被移除，也不能复用块号。
+            self.store.sync_next_block_id(int(meta.get("next_bid", 1)))
         else:
             self.next_vid = 1
             self.next_tid = 1
@@ -144,7 +146,11 @@ class WaveRepo:
         atomic_write(
             self.meta_path,
             json.dumps(
-                {"next_vid": self.next_vid, "next_tid": self.next_tid},
+                {
+                    "next_vid": self.next_vid,
+                    "next_tid": self.next_tid,
+                    "next_bid": self.store.next_block_id,
+                },
                 indent=2,
             ).encode("utf-8"),
             durable=self.durable,
@@ -166,6 +172,11 @@ class WaveRepo:
         while pos + LOG_REC.size <= len(data):
             rec_type, vid, length, parent, mhash = LOG_REC.unpack_from(data, pos)
             name = mhash.hex()
+            # 版本号水位以日志为准：长驻进程可能在打开后才看到其他进程发布
+            # 的版本，重放后必须把 next_vid 抬到最高记录之后，避免回写
+            # meta.json 时把水位冲低、导致新进程分配出已存在的版本号。
+            if vid + 1 > self.next_vid:
+                self.next_vid = vid + 1
             if rec_type == LOG_TYPE_VERSION:
                 self._versions[vid] = VersionInfo(
                     vid, length, parent, name, False, deleted=False
@@ -220,6 +231,8 @@ class WaveRepo:
                         self._versions[new_vid] = VersionInfo(
                             new_vid, length, base_vid, mname, False
                         )
+                    if new_vid + 1 > self.next_vid:
+                        self.next_vid = new_vid + 1
                     atomic_write(
                         os.path.join(bdir, "PUBLISHED"),
                         PUBLISHED_REC.pack(new_vid),
@@ -443,16 +456,22 @@ class WaveRepo:
 
     # ================================================================ 删除与 GC
     def delete_version(self, vid):
-        """为版本写墓碑。空间在下次 gc() 时回收。"""
-        self._require_version(vid)
+        """为版本写墓碑。空间在下次 gc() 时回收。
+
+        长驻回收进程可能在打开仓库后才看到其他进程发布的版本，因此在锁内
+        先重放版本日志再校验，避免对“另一个进程刚导入并交由本进程删除”
+        的版本误报 NotFound。
+        """
         self.store.lock()
         try:
+            self._replay_log()
+            info = self._require_version(vid)
             self.store.append_log(
                 LOG_REC.pack(
                     LOG_TYPE_TOMBSTONE, vid, 0, 0, b"\x00" * 32
                 )
             )
-            self._versions[vid].deleted = True
+            info.deleted = True
         finally:
             self.store.unlock()
 
@@ -469,10 +488,18 @@ class WaveRepo:
 
         存活根集合 = 所有未删除版本 + 租约未过期事务的底稿及已发布批次。
         返回统计字典。
+
+        长驻回收进程可能在打开仓库后一直持有旧的索引/版本视图，因此进入
+        锁后先重载 ``index.log`` 与 ``versions.log``，再做崩溃恢复与根集合
+        计算；回收末尾把块索引压缩到仅剩存活块登记，使多轮“导入-删除-
+        回收”后仓库元数据体积保持有界。
         """
         self.store.lock()
         try:
-            # 先做一次崩溃恢复，确保带 COMMIT 的批次不被误删。
+            # 拿到其他进程最新提交/墓碑/索引压缩后的持久化视图。
+            self.store.reload_index()
+            self._replay_log()
+            # 再做一次崩溃恢复，确保带 COMMIT 的批次不被误删。
             self._recover_txns()
 
             alive_manifests = set()
@@ -486,7 +513,9 @@ class WaveRepo:
                 self._add_manifest_roots(info.manifest_name,
                                          alive_manifests, alive_blocks)
 
-            # 根 2：租约仍有效的事务（底稿 + 各已发布批次的清单）
+            # 根 2：租约仍有效的事务（底稿 + 各已发布批次的清单）。
+            # 即使底稿版本已被写墓碑，只要事务仍存活，其引用内容就保留
+            # （派生等待期间另一进程删除并回收底稿的场景）。
             if os.path.isdir(self.store.txn_dir):
                 for name in sorted(os.listdir(self.store.txn_dir)):
                     tdir = os.path.join(self.store.txn_dir, name)
@@ -528,8 +557,9 @@ class WaveRepo:
             self._sweep_tmp(self.store.manifests_dir)
 
             # 回收孤儿块：分两类
-            #  (a) 索引中登记但不被任何存活根引用的块（磁盘上可能已损坏/
-            #      被删除）——从索引登记角度统一计为回收；
+            #  (a) 索引中登记但不被任何存活根引用的块 id：注销其登记；
+            #      对象文件仅在其 sha256 不被任何存活 id 共享时才删除
+            #      （同一内容可能因跨进程索引滞后而有多个块 id）。
             #  (b) 磁盘上存在但从未进入索引的崩溃遗留文件。
             alive_digests = {
                 self.store.block_digest(bid).hex() for bid in alive_blocks
@@ -543,11 +573,12 @@ class WaveRepo:
                     continue
                 digest, _size = self.store._id_to_hash[bid]
                 path = self.store.object_path(digest)
-                try:
-                    bytes_freed += os.path.getsize(path)
-                except OSError:
-                    pass
-                self.store.remove_block(bid)
+                if digest.hex() not in alive_digests:
+                    try:
+                        bytes_freed += os.path.getsize(path)
+                    except OSError:
+                        pass
+                    self.store.remove_block(bid)
                 blocks_removed += 1
             for path, name in self.store.all_block_files():
                 if name in alive_digests or name in known:
@@ -559,6 +590,10 @@ class WaveRepo:
                 except OSError:
                     continue
             self._sweep_tmp(self.store.blocks_dir)
+
+            # 压缩块索引：只保留存活块 id 的定长登记。此后 index.log 的
+            # 体积只与当前存活波形有关，不再随历史导入轮数累积。
+            self.store.compact_index(alive_blocks)
 
             return {
                 "blocks_removed": blocks_removed,

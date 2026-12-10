@@ -18,6 +18,7 @@
 import hashlib
 import os
 import struct
+import time
 
 from .errors import Blocked
 
@@ -78,6 +79,40 @@ class BlockStore:
         self._load_index()
 
     # ------------------------------------------------------------------ 初始化
+    @property
+    def next_block_id(self):
+        """下一个将分配的块 id（单调水位，只增不减）。"""
+        return self._next_block_id
+
+    def sync_next_block_id(self, watermark):
+        """用 meta.json 中持久化的块号水位抬高本实例的分配起点。"""
+        watermark = int(watermark)
+        if watermark > self._next_block_id:
+            self._next_block_id = watermark
+
+    def _parse_index(self, data):
+        """解析索引字节，重建 ``_hash_to_id`` / ``_id_to_hash`` 与水位。
+
+        解析出的水位与实例既有水位取大，保证索引压缩丢弃旧记录后块号
+        也不会被复用。
+        """
+        if data[:len(INDEX_MAGIC)] != INDEX_MAGIC:
+            raise ValueError("块索引魔数不匹配，仓库可能已损坏: %s" % self.index_path)
+        hash_to_id = {}
+        id_to_hash = {}
+        next_id = self._next_block_id
+        pos = len(INDEX_MAGIC)
+        while pos + INDEX_REC_SIZE <= len(data):
+            bid, h, size = INDEX_REC.unpack_from(data, pos)
+            hash_to_id[h] = bid
+            id_to_hash[bid] = (h, size)
+            if bid >= next_id:
+                next_id = bid + 1
+            pos += INDEX_REC_SIZE
+        self._hash_to_id = hash_to_id
+        self._id_to_hash = id_to_hash
+        self._next_block_id = next_id
+
     def _load_index(self):
         if not os.path.exists(self.index_path):
             atomic_write(self.index_path, INDEX_MAGIC, durable=self.durable)
@@ -85,31 +120,59 @@ class BlockStore:
         with open(self.index_path, "rb") as f:
             data = f.read()
         self.bytes_read += len(data)
-        pos = len(INDEX_MAGIC)
-        if data[:pos] != INDEX_MAGIC:
-            raise ValueError("块索引魔数不匹配，仓库可能已损坏: %s" % self.index_path)
-        while pos + INDEX_REC_SIZE <= len(data):
-            bid, h, size = INDEX_REC.unpack_from(data, pos)
-            self._hash_to_id[h] = bid
-            self._id_to_hash[bid] = (h, size)
-            if bid >= self._next_block_id:
-                self._next_block_id = bid + 1
-            pos += INDEX_REC_SIZE
+        self._parse_index(data)
+
+    def reload_index(self):
+        """从磁盘重新载入块索引。
+
+        长驻的回收进程可能在打开仓库后，目睹多个进程追加块登记、甚至
+        其他 GC 压缩索引；每次回收前调用本方法即可拿到最新视图。
+        """
+        if not os.path.exists(self.index_path):
+            return
+        with open(self.index_path, "rb") as f:
+            data = f.read()
+        self.bytes_read += len(data)
+        self._parse_index(data)
+
+    def compact_index(self, keep_bids):
+        """把 index.log 原子重写为仅包含 ``keep_bids`` 的登记。
+
+        GC 回收后调用：被多轮临时波形占用又删除的块登记不再留在只追加
+        索引里，使仓库元数据体积有界。块号水位由 ``meta.json`` 与
+        ``_next_block_id`` 的单调性保护，被丢弃的旧块号不会被重新分配。
+        """
+        out = bytearray(INDEX_MAGIC)
+        for bid in sorted(set(keep_bids)):
+            digest, size = self._id_to_hash[bid]
+            out += INDEX_REC.pack(bid, digest, size)
+        atomic_write(self.index_path, bytes(out), durable=self.durable)
 
     # ------------------------------------------------------------------ 锁
-    def lock(self):
-        """获取进程间排他锁（非阻塞；同进程可重入）。"""
+    def lock(self, timeout=5.0):
+        """获取进程间排他锁；同进程可重入。
+
+        两个长驻进程轮流写入/回收时，临界区都很短，短暂争用应等待而不是
+        立刻失败，因此默认以 10ms 间隔非阻塞轮询最多 ``timeout`` 秒；超时
+        仍拿不到锁才抛 :class:`Blocked`（与历史“锁被长期占用即拒绝”的
+        语义一致）。传 ``timeout=0`` 可恢复立即失败的行为。
+        """
         if self._lock_fd is not None:
             return
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            import fcntl
+        import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
-            raise Blocked("仓库正被另一个写操作占用")
-        self._lock_fd = fd
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fd = fd
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise Blocked("仓库正被另一个写操作占用")
+                time.sleep(0.01)
 
     def unlock(self):
         if self._lock_fd is None:
@@ -128,13 +191,26 @@ class BlockStore:
     def block_exists(self, digest):
         return os.path.exists(self.object_path(digest))
 
+    def _append_index_record(self, bid, digest, size):
+        with open(self.index_path, "ab") as f:
+            f.write(INDEX_REC.pack(bid, digest, int(size)))
+            f.flush()
+            if self.durable:
+                os.fsync(f.fileno())
+
     def put_block(self, data):
-        """写入一个块（内容寻址去重），返回块 id。"""
+        """写入一个块（内容寻址去重），返回块 id。
+
+        若同一摘要已登记但对象文件已被其他进程的 GC 删除（典型场景：
+        长驻写入进程先导入过某临时波形，其块被回收，之后又用同一 4KiB
+        内容派生新版），则重建对象文件并补回该块号的索引登记，使引用
+        旧块号的新清单仍可逐字节恢复。
+        """
         if len(data) > BLOCK_SIZE:
             raise ValueError("块长度超过 %d 字节" % BLOCK_SIZE)
         digest = hashlib.sha256(data).digest()
         existing = self._hash_to_id.get(digest)
-        if existing is not None:
+        if existing is not None and self.block_exists(digest):
             return existing
         path = self.object_path(digest)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -147,13 +223,14 @@ class BlockStore:
         os.rename(tmp, path)
         if self.durable:
             fsync_dir(os.path.dirname(path))
+        if existing is not None:
+            # 旧块号的登记可能已被索引压缩移除：补写一条登记。
+            self._append_index_record(existing, digest, len(data))
+            self._id_to_hash[existing] = (digest, len(data))
+            return existing
         bid = self._next_block_id
         self._next_block_id += 1
-        with open(self.index_path, "ab") as f:
-            f.write(INDEX_REC.pack(bid, digest, len(data)))
-            f.flush()
-            if self.durable:
-                os.fsync(f.fileno())
+        self._append_index_record(bid, digest, len(data))
         self._hash_to_id[digest] = bid
         self._id_to_hash[bid] = (digest, len(data))
         return bid
