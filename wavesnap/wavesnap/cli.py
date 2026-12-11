@@ -98,12 +98,26 @@ def build_parser():
 
     sub.add_parser("gc", help="回收无主空间")
     sub.add_parser("du", help="统计仓库文件总字节数")
+
+    sp = sub.add_parser("backup-list", help="列出备份流中的完整时点")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("backup-full", help="确保只读全备已建立")
+    sp.add_argument("--root", help="备份根目录（缺省为 <repo>.backup）")
+
+    sp = sub.add_parser("backup-restore", help="只凭全备与增量流还原到指定时点")
+    sp.add_argument("dest", help="恢复目标目录（必须不存在或为空）")
+    sp.add_argument("--upto", type=int, default=None,
+                    help="操作序号；缺省恢复到最后一个完整时点")
+    sp.add_argument("--root", help="备份根目录（缺省为 <repo>.backup）")
     return p
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    repo = WaveRepo(args.repo, durable=not args.no_fsync)
+    backup_root = getattr(args, "root", None)
+    repo = WaveRepo(args.repo, durable=not args.no_fsync,
+                    backup_root=backup_root)
     try:
         return _dispatch(repo, args)
     except NotFound as e:
@@ -225,6 +239,35 @@ def _dispatch(repo, args):
 
     if cmd == "du":
         print(repo_size(args.repo))
+        return 0
+
+    if cmd == "backup-list":
+        points = repo.backup_points()
+        if args.json:
+            print(json.dumps([
+                {"seq": p.seq, "op": p.op, "vid": p.vid,
+                 "parent": p.parent, "length": p.length}
+                for p in points
+            ]))
+        else:
+            for p in points:
+                print("%d\t%s\tv%d\tparent=%s\t%d bytes"
+                      % (p.seq, p.op, p.vid,
+                         p.parent if p.parent else "-", p.length))
+        return 0
+
+    if cmd == "backup-full":
+        path = repo.backup_ensure_full()
+        print("full snapshot: %s" % path)
+        return 0
+
+    if cmd == "backup-restore":
+        point = repo.backup_restore(args.dest, upto=args.upto)
+        print(json.dumps({
+            "seq": point.seq, "op": point.op, "vid": point.vid,
+            "parent": point.parent, "length": point.length,
+            "path": point.path,
+        }))
         return 0
 
     return 1

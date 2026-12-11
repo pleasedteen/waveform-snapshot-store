@@ -28,6 +28,12 @@
 - **并发安全**：写操作通过 `flock` 进程间排他锁串行化；事务带租约
   （可心跳续租）。派生等待期间，另一个进程删除底稿并回收时，事务仍引用
   的内容会被保留，事务随后仍能继续并发布。
+- **连续备份**：首次发布/删除时自动在仓库旁建立一份**只读全备**
+  （`<repo>.backup/full/`，文件置为只读，永不改写），此后每次发布
+  （`import`/`commit`/`trim`）或删除成功，都会把对应变更追加到本地备份流
+  （`stream.log`）。只凭全备 + 这条流即可还原任意完整时点的版本号、父版本
+  与波形内容；末次变更只收到一部分（尾部残帧）时，默认恢复到上一个完整
+  时点。
 
 ## 一条命令跑测试
 
@@ -43,8 +49,9 @@
 - 从全新进程恢复任一版本的任意 4 KiB 区间，实际读入的仓库正文（含校验与
   解码所读）**不超过 256 KiB**（实测约 36 KiB；即使把打开仓库时读取索引
   和版本日志的字节也算入，也仅约 203 KiB）；
-- 全套 23 个测试在约 10 秒内完成，预算 80 秒。测试覆盖三个崩溃注入点
-  （编辑落盘后、COMMIT 后、版本日志追加后）的原子性与幂等恢复。
+- 全套 34 个测试在约 15 秒内完成，预算 80 秒。测试覆盖三个崩溃注入点
+  （编辑落盘后、COMMIT 后、版本日志追加后）的原子性与幂等恢复，以及连续
+  备份的逐时点还原、残帧回退、只读全备、跨进程分支与 1 MiB 备份预算。
 
 ## 仓库布局
 
@@ -57,7 +64,19 @@
 ├── txn/<tid>/                 派生事务：编辑日志、COMMIT/PUBLISHED、租约
 ├── lock                       flock 进程间互斥锁
 └── meta.json                  版本号/事务号分配水位
+
+<repo>.backup/                 连续备份（与仓库同级，仓库被回收后仍可恢复）
+├── full/                      只读全备（创建后文件全部置为 0o444）
+│   ├── FULL.json              全备元数据（格式、创建时间、基准序号）
+│   └── artifact/              仓库在某一时点的完整拷贝
+├── stream.log                 追加式增量流：每次发布/删除一条 CRC 帧记录
+└── lock                       备份追加的进程间互斥锁
 ```
+
+备份流按“操作序号”编号，每条记录用 `magic + 长度 + crc32` 帧封装。读取时
+遇到不完整或校验失败的末帧即停止，因此末次变更只收到一半时自动退回到上一
+个完整时点；下一次追加会先截断残帧再续写。全备只在首次写入时创建一次，
+是两个已打开进程共享的同一份只读底稿，各自从中派生互不干扰。
 
 设计要点：
 
@@ -91,7 +110,21 @@ part = repo.read_range(v2, 4096, 8192)         # 区间恢复
 v3 = repo.trim(v2)                             # 剪除坏区间，发布干净新版本
 repo.delete_version(v1)                        # 写墓碑
 print(repo.gc())                               # 回收无主空间
+
+# 连续备份
+points = repo.backup_points()                  # 备份流中的完整时点
+point = repo.backup_restore("./restored")      # 还原到最后一个完整时点
+point = repo.backup_restore("./at-v2", upto=2) # 还原到指定操作序号
+point = repo.backup_restore("./before-x", upto=points[3])
+r2 = point.open()                              # 打开还原出的仓库
+print(r2.restore(point.vid))
 ```
+
+备份默认放在 `<repo>.backup`；可用 `WaveRepo(path, backup_root=...)` 指定
+其他位置。`backup_restore(dest, upto=None)` 只读取全备与 `stream.log`，不
+依赖原仓库目录。`upto` 可为操作序号或 `BackupPoint`，缺省为最后一个完整
+时点（残帧会自动回退）。`RestoredPoint` 给出该时点的 `seq/op/vid/parent/
+length`，`open()` 返回可正常查询与恢复的 `WaveRepo`。
 
 异常都在 `wavesnap.errors` 下：`NotFound`、`CorruptionError`（带
 `bad_ranges`）、`InvalidEdit`、`TransactionClosed`、`LeaseExpired`、
@@ -117,6 +150,10 @@ $W trim 2
 $W delete 1
 $W gc
 $W du                               # 仓库文件总字节数
+$W backup-list                      # 列出备份流中的完整时点
+$W backup-full                      # 确保只读全备已建立
+$W backup-restore ./restored        # 只凭全备+流还原到最后一个完整时点
+$W backup-restore ./at2 --upto 2    # 还原到指定操作序号
 ```
 
 退出码：成功 0；参数/状态错误 1；对象不存在 2；损坏 3（同时在 stdout 打
@@ -125,7 +162,9 @@ $W du                               # 仓库文件总字节数
 ## 崩溃与并发模型
 
 - 提交一批修订的顺序：编辑记录 fsync → 重新分块写块 → 写清单 →
-  `COMMIT` 原子落盘 → 追加版本日志 → `PUBLISHED` 原子落盘。
+  `COMMIT` 原子落盘 → **追加备份流** → 追加版本日志 → `PUBLISHED` 原子落盘。
+  备份记录先于版本日志与 `PUBLISHED`，因此任何“成功可见”的变更必已在备份
+  流中；崩溃后补发布时按 `vid` 去重，不会重复追加。
 - 重开仓库时，带 `COMMIT` 而无 `PUBLISHED` 的批次按清单哈希幂等补发布；
   没有 `COMMIT` 的批次永远不可见，等租约过期后由 `gc` 回收。
 - 租约默认 30 秒；长事务用 `derive(..., heartbeat=True)` 或 CLI

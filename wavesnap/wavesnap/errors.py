@@ -35,3 +35,7 @@ class InvalidEdit(WavesnapError):
 
 class Blocked(WavesnapError):
     """仓库锁正被另一个进程持有。"""
+
+
+class BackupError(WavesnapError):
+    """备份/恢复操作失败（缺少全备、目标非空、记录损坏等）。"""

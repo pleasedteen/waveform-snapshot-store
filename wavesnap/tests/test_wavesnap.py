@@ -475,6 +475,306 @@ class TestCrashAndConcurrency(TempRepoMixin, unittest.TestCase):
         fresh.close()
 
 
+class TestBackup(TempRepoMixin, unittest.TestCase):
+    """连续备份：只读全备 + 追加式增量流，只凭二者即可还原任意时点。"""
+
+    def _backup_root(self):
+        return self.repo_path + ".backup"
+
+    def _stream_size(self):
+        p = os.path.join(self._backup_root(), "stream.log")
+        return os.path.getsize(p) if os.path.exists(p) else 0
+
+    def _full_size(self):
+        total = 0
+        root = os.path.join(self._backup_root(), "full")
+        for dp, _ds, fs in os.walk(root):
+            for n in fs:
+                total += os.path.getsize(os.path.join(dp, n))
+        return total
+
+    def test_full_snapshot_is_read_only_after_first_change(self):
+        data = bytes(range(256)) * 64
+        self.repo.import_version(data)
+        self.assertTrue(self.repo.backup.has_full())
+        root = os.path.join(self._backup_root(), "full")
+        modes = []
+        for dp, _ds, fs in os.walk(root):
+            for n in fs:
+                modes.append(os.stat(os.path.join(dp, n)).st_mode & 0o222)
+        self.assertTrue(modes)
+        self.assertTrue(all(m == 0 for m in modes),
+                        "全备文件必须全部只读")
+
+    def test_each_publish_and_delete_appends_to_stream(self):
+        data = b"".join(bytes([i]) * BLOCK_SIZE for i in range(4))
+        v1 = self.repo.import_version(data)
+        self.assertEqual([p.vid for p in self.repo.backup_points()], [v1])
+        txn = self.repo.derive(v1)
+        txn.replace(0, BLOCK_SIZE, b"R" * BLOCK_SIZE)
+        v2 = txn.commit()
+        txn.replace(0, BLOCK_SIZE, b"S" * BLOCK_SIZE)
+        v3 = txn.commit()
+        txn.close()
+        self.repo.delete_version(v1)
+        points = self.repo.backup_points()
+        self.assertEqual([(p.op, p.vid) for p in points],
+                         [("import", 1), ("edit", 2), ("edit", 3),
+                          ("delete", 1)])
+        # 父版本链条完整
+        self.assertIsNone(points[0].parent)
+        self.assertEqual(points[1].parent, 1)
+        self.assertEqual(points[2].parent, 2)
+        self.assertEqual(points[0].length, len(data))
+        self.assertGreater(self._stream_size(), 0)
+
+    def test_restore_recreates_each_point_by_full_plus_stream_only(self):
+        data = b"".join(bytes([i]) * BLOCK_SIZE for i in range(4))
+        v1 = self.repo.import_version(data)
+        txn = self.repo.derive(v1)
+        txn.insert(0, b"HEAD" * 4)
+        v2 = txn.commit()
+        txn.replace(100, 8, b"CHANGED!")
+        v3 = txn.commit()
+        txn.close()
+        self.repo.delete_version(v1)
+
+        expected = {
+            1: data,
+            2: b"HEAD" * 4 + data,
+            3: (b"HEAD" * 4 + data)[:100] + b"CHANGED!"
+               + (b"HEAD" * 4 + data)[108:],
+        }
+        # 只凭备份目录恢复：先把原仓库整体移走，确保不再引用它的任何字节。
+        moved = self.repo_path + ".moved"
+        self.repo.close()
+        shutil.move(self.repo_path, moved)
+        opener = WaveRepo(moved, enable_backup=False,
+                          backup_root=self._backup_root())
+        try:
+            for seq in (1, 2, 3, 4):
+                dest = os.path.join(self.tmp, "restore-%d" % seq)
+                point = opener.backup_restore(dest, upto=seq)
+                rr = point.open()
+                try:
+                    live = {v.vid for v in rr.list_versions()}
+                    if seq == 4:  # 删除后 v1 不可见
+                        self.assertNotIn(1, live)
+                        self.assertEqual(live, {2, 3})
+                        for vid in (2, 3):
+                            self.assertEqual(rr.restore(vid), expected[vid])
+                    else:
+                        for vid, want in expected.items():
+                            if vid <= seq:
+                                self.assertEqual(rr.restore(vid), want,
+                                                 "upto=%d v%d" % (seq, vid))
+                finally:
+                    rr.close()
+        finally:
+            opener.close()
+
+    def test_default_restore_falls_back_when_tail_is_partial(self):
+        v1 = self.repo.import_version(b"x" * BLOCK_SIZE * 2)
+        txn = self.repo.derive(v1)
+        txn.replace(0, 8, b"AAAAAAAA")
+        v2 = txn.commit()
+        txn.replace(0, 8, b"BBBBBBBB")
+        v3 = txn.commit()
+        txn.close()
+
+        stream = os.path.join(self._backup_root(), "stream.log")
+        whole = open(stream, "rb").read()
+        # 追加一个只有半截的帧，模拟“末次变更只收到一部分”。
+        with open(stream, "ab") as f:
+            f.write(b"WSB1" + struct.pack(">II", 4096, 0xDEADBEEF) + b"torn")
+        recs, valid = self.repo.backup.read_records()
+        self.assertEqual(valid, len(whole))
+        self.assertEqual(recs[-1]["vid"], v3)
+
+        dest = os.path.join(self.tmp, "torn-restore")
+        point = self.repo.backup_restore(dest)
+        self.assertEqual(point.vid, v3)  # 回退到上一个完整时点
+        rr = point.open()
+        try:
+            self.assertEqual(rr.restore(v3), b"BBBBBBBB" + b"x" * (BLOCK_SIZE * 2 - 8))
+        finally:
+            rr.close()
+
+    def test_corrupt_frame_middle_falls_back_to_previous(self):
+        v1 = self.repo.import_version(b"y" * BLOCK_SIZE)
+        txn = self.repo.derive(v1)
+        txn.replace(0, 4, b"AAAA")
+        v2 = txn.commit()
+        txn.close()
+        recs, valid = self.repo.backup.read_records()
+        self.assertEqual(recs[-1]["vid"], v2)
+        # 破坏最后一个完整帧的 CRC：应回退到前一个完整记录（导入）。
+        stream = os.path.join(self._backup_root(), "stream.log")
+        raw = bytearray(open(stream, "rb").read())
+        raw[-1] ^= 0xFF
+        with open(stream, "wb") as f:
+            f.write(raw)
+        point = self.repo.backup_restore(os.path.join(self.tmp, "c"))
+        self.assertEqual(point.vid, v1)
+        self.assertEqual(point.op, "import")
+
+    def test_backup_survives_repo_delete_and_full_restore(self):
+        data = os.urandom(BLOCK_SIZE * 3)
+        v1 = self.repo.import_version(data)
+        txn = self.repo.derive(v1)
+        txn.insert(0, b"PRE")
+        v2 = txn.commit()
+        txn.close()
+        self.repo.close()
+        # 波形库被整体回收/丢失
+        shutil.rmtree(self.repo_path)
+        self.assertFalse(os.path.exists(self.repo_path))
+        # 只凭备份目录恢复（用一个指向不存在路径的实例读取备份）
+        opener = WaveRepo(self.repo_path + "-gone", enable_backup=False,
+                          backup_root=self._backup_root())
+        try:
+            point = opener.backup_restore(
+                os.path.join(self.tmp, "recovered"))
+            rr = point.open()
+            try:
+                self.assertEqual(rr.restore(v2), b"PRE" + data)
+            finally:
+                rr.close()
+        finally:
+            opener.close()
+        self.repo = WaveRepo(os.path.join(self.tmp, "placeholder"))
+
+    def test_trim_is_recorded_and_restorable(self):
+        data = b"".join(bytes([i]) * BLOCK_SIZE for i in range(5))
+        v1 = self.repo.import_version(data)
+        man = self.repo.get_manifest(v1)
+        bid = man.entries[2][0]
+        os.remove(self.repo.store.object_path(
+            self.repo.store.block_digest(bid)))
+        v2 = self.repo.trim(v1)
+        points = self.repo.backup_points()
+        self.assertEqual(points[-1].op, "trim")
+        self.assertEqual(points[-1].vid, v2)
+        self.assertEqual(points[-1].parent, v1)
+        self.assertTrue(points[-1].flags & 1)
+        point = self.repo.backup_restore(os.path.join(self.tmp, "trim-rst"))
+        rr = point.open()
+        try:
+            self.assertEqual(rr.restore(v2),
+                             data[:2 * BLOCK_SIZE] + data[3 * BLOCK_SIZE:])
+        finally:
+            rr.close()
+
+    def test_two_processes_branch_from_same_base(self):
+        self.repo.import_version(bytes(range(256)) * 64)
+        self.repo.close()
+        env = dict(os.environ, PYTHONPATH=SRC, WAVESNAP_SRC=SRC)
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-P", HELPER, "branch_commit",
+                 self.repo_path, "a"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ),
+            subprocess.Popen(
+                [sys.executable, "-P", HELPER, "branch_commit",
+                 self.repo_path, "b"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ),
+        ]
+        outs = []
+        for p in procs:
+            out, err = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, err.decode())
+            outs.append(out.decode().strip())
+        self.repo = WaveRepo(self.repo_path)
+        # 两个分支版本共享底稿 v1，父版本都是 1
+        branches = [v for v in self.repo.list_versions() if v.parent == 1]
+        self.assertEqual(len(branches), 2)
+        point = self.repo.backup_restore(os.path.join(self.tmp, "branch-rst"))
+        rr = point.open()
+        try:
+            heads = {}
+            for v in rr.list_versions():
+                if v.parent == 1:
+                    heads[v.vid] = rr.read_range(v.vid, 0, 4)
+            self.assertEqual(sorted(heads.values()), [b"AAAA", b"BBBB"])
+        finally:
+            rr.close()
+
+    def test_full_backup_is_shared_read_only_by_two_open_repos(self):
+        self.repo.import_version(b"z" * BLOCK_SIZE * 2)
+        second = WaveRepo(self.repo_path)
+        try:
+            self.assertTrue(self.repo.backup.has_full())
+            self.assertTrue(second.backup.has_full())
+            self.assertEqual(self.repo.backup.full_dir,
+                             second.backup.full_dir)
+        finally:
+            second.close()
+
+
+class TestBackupBudget(unittest.TestCase):
+    """硬性指标：全备之外所需的备份数据合计 ≤ 1 MiB。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="wavesnap-bkbudget-")
+        cls.repo_path = os.path.join(cls.tmp, "repo")
+        repo = WaveRepo(cls.repo_path)
+        wave = fixtures.make_wave()
+        v1 = repo.import_version(wave)
+        txn = repo.derive(v1)
+        txn.insert(0, fixtures.make_insert_blob())
+        txn.commit()
+        for i, pos in enumerate(fixtures.replacement_positions()):
+            txn.replace(pos, fixtures.REPLACE_SIZE,
+                        fixtures.make_replacement_blob(i))
+            txn.commit()
+        txn.close()
+        # 删除部分旧版本，确保删除也进入备份流
+        vids = [v.vid for v in repo.list_versions()]
+        for vid in vids[:-3]:
+            repo.delete_version(vid)
+        repo.gc()
+        cls.final_vid = max(v.vid for v in repo.list_versions())
+        cls.points = repo.backup_points()
+        cls.root = cls.repo_path + ".backup"
+        repo.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_01_non_full_backup_bytes_within_budget(self):
+        full_prefix = os.path.join(self.root, "full") + os.sep
+        total = 0
+        for dp, _ds, fs in os.walk(self.root):
+            for n in fs:
+                path = os.path.join(dp, n)
+                if path.startswith(full_prefix):
+                    continue
+                total += os.path.getsize(path)
+        print("\n[备份] 全备之外备份数据合计 %.1f KiB（上限 1024 KiB）"
+              % (total / 1024))
+        self.assertLessEqual(total, 1024 * 1024)
+
+    def test_02_restore_uses_only_full_and_stream(self):
+        # 快照 + 流足以还原最后时点的版本号、父版本与波形内容
+        repo = WaveRepo(self.repo_path, enable_backup=False)
+        try:
+            point = repo.backup_restore(os.path.join(self.tmp, "final"))
+        finally:
+            repo.close()
+        rr = point.open()
+        try:
+            self.assertEqual(point.op, "delete")
+            self.assertEqual(rr.restore(self.final_vid),
+                             fixtures.expected_final_wave())
+            self.assertNotIn(1, {v.vid for v in rr.list_versions()})
+        finally:
+            rr.close()
+
+
 class TestResourceBudget(unittest.TestCase):
     """固定种子资源开销测试（题目硬性指标）。
 

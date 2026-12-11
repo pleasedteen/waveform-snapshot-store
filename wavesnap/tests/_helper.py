@@ -14,6 +14,9 @@ from wavesnap import WaveRepo  # noqa: E402
 def main():
     mode = sys.argv[1]
     repo_path = sys.argv[2]
+    if mode == "branch_commit":
+        _branch_commit(repo_path, sys.argv[3])
+        return
     repo = WaveRepo(repo_path)
 
     if mode == "derive":
@@ -88,6 +91,32 @@ def main():
 
     else:
         raise SystemExit("unknown mode: %s" % mode)
+
+
+def _branch_commit(repo_path, tag):
+    """两个进程从同一底稿 v1 各自派生一个分支并提交。"""
+    import time
+
+    from wavesnap.errors import Blocked
+
+    def retry(fn):
+        for _ in range(400):
+            try:
+                return fn()
+            except Blocked:
+                time.sleep(0.01)
+        raise SystemExit("blocked")
+
+    repo = retry(lambda: WaveRepo(repo_path, lease_ttl=60))
+    try:
+        txn = retry(lambda: repo.derive(1))
+        txn.insert(0, b"AAAA" if tag == "a" else b"BBBB")
+        vid = retry(txn.commit)
+        txn.close()
+        print("PUBLISHED %s %d base=%d" % (tag, vid, txn.base_vid),
+              flush=True)
+    finally:
+        repo.close()
 
 
 if __name__ == "__main__":

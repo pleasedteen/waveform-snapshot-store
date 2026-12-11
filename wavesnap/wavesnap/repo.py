@@ -29,6 +29,12 @@ import struct
 import time
 
 from . import manifest as manifest_mod
+from .backup import (
+    BackupManager,
+    EDIT_DELETE as BK_DELETE,
+    EDIT_INSERT as BK_INSERT,
+    EDIT_REPLACE as BK_REPLACE,
+)
 from .blockstore import BLOCK_SIZE, BlockStore, atomic_write, fsync_dir
 from .edits import apply_edits, manifest_to_pieces, rechunk
 from .errors import (
@@ -110,17 +116,54 @@ def _merge_ranges(ranges):
     return [(s, e) for s, e in out]
 
 
+def _read_batch_edits(bdir):
+    """读回批次目录中已落盘的修订记录；缺失或损坏时返回 None。"""
+    files = sorted(
+        (n for n in os.listdir(bdir) if n.startswith("edit_")),
+        key=lambda n: int(n.split("_", 1)[1]),
+    )
+    edits = []
+    try:
+        for name in files:
+            with open(os.path.join(bdir, name), "rb") as f:
+                raw = f.read()
+            kind, pos, length = EDIT_HDR.unpack_from(raw, 0)
+            pos_bytes = EDIT_HDR.size
+            if kind == EDIT_INSERT:
+                data = raw[pos_bytes:]
+                edits.append((BK_INSERT, pos, 0, data))
+            elif kind == EDIT_DELETE:
+                edits.append((BK_DELETE, pos, length, b""))
+            elif kind == EDIT_REPLACE:
+                (data_len,) = struct.unpack_from(">I", raw, pos_bytes)
+                data = raw[pos_bytes + 4:pos_bytes + 4 + data_len]
+                edits.append((BK_REPLACE, pos, length, data))
+            else:
+                return None
+    except (OSError, struct.error):
+        return None
+    return edits
+
+
 class WaveRepo:
     """波形快照仓库。一个实例对应一个仓库目录，可被多个实例/进程并发打开，
     写操作通过文件锁串行化。"""
 
-    def __init__(self, root, durable=True, lease_ttl=30.0):
+    def __init__(self, root, durable=True, lease_ttl=30.0,
+                 enable_backup=True, backup_root=None):
         self.root = os.path.abspath(root)
         self.durable = durable
         self.lease_ttl = float(lease_ttl)
         os.makedirs(self.root, exist_ok=True)
         self.store = BlockStore(self.root, durable=durable)
         self.meta_path = os.path.join(self.root, "meta.json")
+        # 连续备份：默认放在仓库目录旁的 <repo>.backup，仓库被删除后仍可恢复。
+        self.backup = None
+        self._backup_root = backup_root
+        if backup_root is None:
+            self._backup_root = self.root.rstrip("/\\") + ".backup"
+        if enable_backup:
+            self.backup = BackupManager(self, self._backup_root)
         # vid -> VersionInfo（含已删除版本，deleted 位区分）
         self._versions = {}
         self._txns = {}  # tid -> Txn（本进程打开的事务）
@@ -149,6 +192,17 @@ class WaveRepo:
             ).encode("utf-8"),
             durable=self.durable,
         )
+
+    def _reload_meta_locked(self):
+        """在持锁状态下重新读取磁盘水位，避免多个已打开进程各自缓存
+        ``next_vid``/``next_tid`` 而导致重复分配。"""
+        try:
+            with open(self.meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.next_vid = max(self.next_vid, int(meta["next_vid"]))
+            self.next_tid = max(self.next_tid, int(meta["next_tid"]))
+        except (OSError, ValueError, KeyError):
+            pass
 
     # ================================================================ 恢复
     def _locked_recover(self):
@@ -207,16 +261,25 @@ class WaveRepo:
                         v.manifest_name == mname
                         for v in self._versions.values()
                     )
+                    manifest_obj = manifest_mod.unpack(
+                        self.store.read_manifest_file(mname)
+                    )
+                    length = manifest_obj.length
+                    log_rec = None
                     if not already:
-                        length = manifest_mod.unpack(
-                            self.store.read_manifest_file(mname)
-                        ).length
-                        self.store.append_log(
-                            LOG_REC.pack(
-                                LOG_TYPE_VERSION, new_vid, length,
-                                base_vid, mhash
-                            )
+                        log_rec = LOG_REC.pack(
+                            LOG_TYPE_VERSION, new_vid, length,
+                            base_vid, mhash
                         )
+                    # 先补备份流，再写 PUBLISHED：备份失败的批次保持
+                    # “已 COMMIT 未 PUBLISHED”，下次打开继续重试。
+                    if self.backup is not None:
+                        self._backup_note_recovered(
+                            bdir, base_vid, new_vid, length,
+                            manifest_obj.entries, log_rec=log_rec,
+                        )
+                    if not already:
+                        self.store.append_log(log_rec)
                         self._versions[new_vid] = VersionInfo(
                             new_vid, length, base_vid, mname, False
                         )
@@ -248,17 +311,47 @@ class WaveRepo:
         info = self._versions.get(vid)
         return info is not None and not info.deleted
 
-    def _require_version(self, vid):
+    def _require_version(self, vid, allow_deleted=False):
         info = self._versions.get(vid)
-        if info is None or info.deleted:
+        if info is None or (info.deleted and not allow_deleted):
             raise NotFound("版本 %d 不存在或已删除" % vid)
         return info
 
-    def get_manifest(self, vid):
-        info = self._require_version(vid)
+    def get_manifest(self, vid, allow_deleted=False):
+        info = self._require_version(vid, allow_deleted=allow_deleted)
         return manifest_mod.unpack(
             self.store.read_manifest_file(info.manifest_name)
         )
+
+    # ================================================================ 备份
+    def _backup_note(self, rec):
+        """把一次成功的发布/删除追加到连续备份流（调用方已持仓库锁）。
+
+        追加失败会向上传播：调用方在写 PUBLISHED 之前调用本方法，因此备份
+        失败时本次变更不会被标记为已发布（重开后可幂等补发布并重试备份），
+        保证“成功可见的变更一定已进入备份流”。
+        """
+        if self.backup is None:
+            return None
+        return self.backup.note_publish(rec)
+
+    def _backup_note_recovered(self, bdir, base_vid, new_vid, length, entries,
+                                log_rec=None):
+        """补发布崩溃遗留批次后，把同一变更追加到备份流。"""
+        if self.backup is None:
+            return
+        edited = _read_batch_edits(bdir)
+        if edited is not None:
+            rec = {"op": "edit", "vid": new_vid, "parent": base_vid,
+                   "length": length, "flags": 0, "edits": edited}
+        else:
+            blocks = [self.store.read_block(bid)[:seg_len]
+                      for bid, seg_len in entries]
+            rec = {"op": "import", "vid": new_vid, "parent": base_vid,
+                   "length": length, "flags": 0, "blocks": blocks}
+        if log_rec is not None:
+            rec["_log_record"] = log_rec
+        self._backup_note(rec)
 
     # ================================================================ 写入：初版
     def import_version(self, data):
@@ -270,35 +363,56 @@ class WaveRepo:
             pieces = [("raw", bytes(data[i:i + BLOCK_SIZE]))
                       for i in range(0, len(data), BLOCK_SIZE)]
             entries, length = rechunk(pieces, self.store)
-            return self._publish(0, entries, length, flags=0)
+            backup_rec = None
+            if self.backup is not None:
+                blocks = [self.store.read_block(bid)[:seg_len]
+                          for bid, seg_len in entries]
+                backup_rec = {"op": "import", "blocks": blocks}
+            return self._publish(0, entries, length, flags=0,
+                                 backup_rec=backup_rec)
         finally:
             self.store.unlock()
 
-    def _publish(self, parent_vid, entries, length, flags):
-        """分配版本号、写清单、追加日志（调用方已持锁）。"""
+    def _publish(self, parent_vid, entries, length, flags, backup_rec=None):
+        """分配版本号、写清单、追加日志（调用方已持锁）。
+
+        ``backup_rec`` 非空时，在追加版本日志之前先把该变更写入连续备份流；
+        备份失败会在此抛出，版本日志尚未追加，重开后整批幂等重试。
+        """
+        self._reload_meta_locked()
         vid = self.next_vid
         self.next_vid += 1
         self._save_meta()
         blob = manifest_mod.pack(vid, length, parent_vid, entries, flags)
         mname = self.store.put_manifest(blob)
-        self.store.append_log(
-            LOG_REC.pack(
-                LOG_TYPE_VERSION, vid, length, parent_vid,
-                bytes.fromhex(mname)
-            )
+        log_rec = LOG_REC.pack(
+            LOG_TYPE_VERSION, vid, length, parent_vid, bytes.fromhex(mname)
         )
+        if backup_rec is not None and self.backup is not None:
+            rec = dict(backup_rec)
+            rec.setdefault("op", "import")
+            rec["vid"] = vid
+            rec["parent"] = parent_vid or None
+            rec["length"] = length
+            rec["flags"] = flags
+            rec["_log_record"] = log_rec
+            self._backup_note(rec)
+        self.store.append_log(log_rec)
         self._versions[vid] = VersionInfo(
             vid, length, parent_vid, mname, bool(flags)
         )
         return vid
 
     # ================================================================ 派生事务
-    def derive(self, base_vid, heartbeat=False, lease_ttl=None):
+    def derive(self, base_vid, heartbeat=False, lease_ttl=None,
+               allow_deleted=False):
         """从现存版本 base_vid 派生一个可逐段修订的事务。"""
         ttl = self.lease_ttl if lease_ttl is None else float(lease_ttl)
         self.store.lock()
         try:
-            base = self.get_manifest(base_vid)  # 校验底稿存在
+            # 校验底稿存在（备份重放允许从已删除版本派生）
+            base = self.get_manifest(base_vid, allow_deleted=allow_deleted)
+            self._reload_meta_locked()
             tid = self.next_tid
             self.next_tid += 1
             self._save_meta()
@@ -333,7 +447,7 @@ class WaveRepo:
         try:
             self._recover_txns()
             latest = self._latest_published_vid(tdir, base_vid)
-            base = self.get_manifest(latest)
+            base = self.get_manifest(latest, allow_deleted=True)
             txn = Txn(self, tid, tdir, base, self.lease_ttl)
             self._txns[tid] = txn
             txn.renew()
@@ -419,6 +533,10 @@ class WaveRepo:
         chunks.sort(key=lambda x: x[0])
         return b"".join(c for _off, c in chunks)
 
+    def _publish_entries(self, parent_vid, entries, length, flags):
+        """写清单并追加日志（调用方已持锁），供 trim 及备份重放复用。"""
+        return self._publish(parent_vid, entries, length, flags)
+
     # ================================================================ 剪除
     def trim(self, vid):
         """从受损版本剪除全部不可读区间，发布可完整恢复的新版本。"""
@@ -427,17 +545,23 @@ class WaveRepo:
         if not bad:
             raise WavesnapError("版本 %d 完好，无需剪除" % vid)
         good_entries = []
+        kept = []
         off = 0
-        for bid, seg_len in man.entries:
+        for idx, (bid, seg_len) in enumerate(man.entries):
             seg = (off, off + seg_len)
             if not any(seg[1] > b0 and seg[0] < b1 for b0, b1 in bad):
                 good_entries.append((bid, seg_len))
+                kept.append(idx)
             off += seg_len
         new_length = sum(seg_len for _, seg_len in good_entries)
         self.store.lock()
         try:
-            return self._publish(vid, good_entries, new_length,
-                                 flags=manifest_mod.FLAG_TRIMMED)
+            return self._publish(
+                vid, good_entries, new_length,
+                flags=manifest_mod.FLAG_TRIMMED,
+                backup_rec=None if self.backup is None else {
+                    "op": "trim", "kept": kept,
+                })
         finally:
             self.store.unlock()
 
@@ -453,6 +577,7 @@ class WaveRepo:
                 )
             )
             self._versions[vid].deleted = True
+            self._backup_note({"op": "delete", "vid": vid})
         finally:
             self.store.unlock()
 
@@ -597,6 +722,32 @@ class WaveRepo:
 
         shutil.rmtree(path, ignore_errors=True)
 
+    def _backup_or_lazy(self):
+        """返回备份管理器；实例未启用备份时按默认根目录临时构造一个，
+        使恢复/查询仍可只凭备份目录进行。"""
+        if self.backup is not None:
+            return self.backup
+        return BackupManager(self, self._backup_root)
+
+    def backup_points(self):
+        """列出备份流中的全部完整时点（按操作顺序）。"""
+        return self._backup_or_lazy().points()
+
+    def backup_ensure_full(self):
+        """确保只读全备已建立，返回全备元数据路径。"""
+        if self.backup is None:
+            raise WavesnapError("本仓库实例未启用连续备份")
+        return self.backup.ensure_full()
+
+    def backup_restore(self, dest, upto=None):
+        """只凭全备与增量流，把仓库恢复到指定时点。
+
+        ``upto`` 可为操作序号或 :class:`BackupPoint`；缺省取最后一个完整
+        时点（末次变更不完整时自动退到上一个完整时点）。``dest`` 必须为空
+        或不存在。返回 :class:`RestoredPoint`。
+        """
+        return self._backup_or_lazy().restore(dest, upto=upto)
+
     def close(self):
         for txn in list(self._txns.values()):
             try:
@@ -728,6 +879,7 @@ class Txn:
 
             # 2) 重新分块、写块对象与清单
             entries, new_length = rechunk(self._pieces, repo.store)
+            repo._reload_meta_locked()
             new_vid = repo.next_vid
             repo.next_vid += 1
             repo._save_meta()
@@ -749,13 +901,35 @@ class Txn:
                 if os.environ["WAVESNAP_CRASH"] == "post_commit":
                     os._exit(17)
 
-            # 4) 追加版本日志（崩溃在这之后也不会重复：重开按清单哈希去重）
-            repo.store.append_log(
-                LOG_REC.pack(
-                    LOG_TYPE_VERSION, new_vid, new_length, self.base_vid,
-                    bytes.fromhex(mname)
-                )
+            # 4) 连续备份：在 PUBLISHED 之前把本批修订追加到备份流。
+            #    即便此前/之后崩溃，重开补发布时会按 vid 去重再次记录，
+            #    因此“成功可见的变更一定已进入备份流”。
+            log_rec = LOG_REC.pack(
+                LOG_TYPE_VERSION, new_vid, new_length, self.base_vid,
+                bytes.fromhex(mname)
             )
+            if repo.backup is not None:
+                edited = _read_batch_edits(bdir)
+                if edited is None:
+                    # 编辑文件缺失时退化为携带完整内容的导入记录，保证可恢复。
+                    blocks = [repo.store.read_block(bid)[:seg_len]
+                              for bid, seg_len in entries]
+                    repo._backup_note({
+                        "op": "import", "vid": new_vid,
+                        "parent": self.base_vid, "length": new_length,
+                        "flags": 0, "blocks": blocks,
+                        "_log_record": log_rec,
+                    })
+                else:
+                    repo._backup_note({
+                        "op": "edit", "vid": new_vid,
+                        "parent": self.base_vid, "length": new_length,
+                        "flags": 0, "edits": edited,
+                        "_log_record": log_rec,
+                    })
+
+            # 5) 追加版本日志（崩溃在这之后也不会重复：重开按清单哈希去重）
+            repo.store.append_log(log_rec)
             repo._versions[new_vid] = VersionInfo(
                 new_vid, new_length, self.base_vid, mname, False
             )
@@ -764,7 +938,7 @@ class Txn:
             if os.environ.get("WAVESNAP_CRASH") == "post_log":
                 os._exit(17)
 
-            # 5) PUBLISHED 标记
+            # 6) PUBLISHED 标记
             atomic_write(
                 os.path.join(bdir, "PUBLISHED"),
                 PUBLISHED_REC.pack(new_vid),
